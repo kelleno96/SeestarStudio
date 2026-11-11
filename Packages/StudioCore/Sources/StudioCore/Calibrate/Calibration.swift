@@ -56,6 +56,10 @@ public final class MasterDark: @unchecked Sendable {
     public let hotPixels: [Int32]      // indices in the CFA plane
     public let median: Float
 
+    init(info: DarkInfo, image: Image, bias: Float, hotPixels: [Int32], median: Float) {
+        self.info = info; self.image = image; self.bias = bias; self.hotPixels = hotPixels; self.median = median
+    }
+
     public init(info: DarkInfo, bias: Float) throws {
         self.info = info
         let (img, h) = try FITS.read(info.url)
@@ -74,8 +78,15 @@ public final class MasterDark: @unchecked Sendable {
     }
 }
 
+public enum DarkMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case modeled = "Modeled for each frame's exact temperature"
+    case nearest = "Nearest master dark"
+    public var id: String { rawValue }
+}
+
 public struct CalibrationOptions: Codable, Hashable, Sendable {
     public var useDarks = true
+    public var darkMode: DarkMode = .modeled
     public var optimizeDarkScale = true
     public var cosmeticCorrection = true
     public var cosmeticSigma: Float = 6

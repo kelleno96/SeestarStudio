@@ -55,6 +55,8 @@ if args.count > 1 && args[1] == "stack" {
     let limit = args.count > 5 ? Int(args[5]) ?? 10000 : 10000
     var settings = StackSettings()
     if args.count > 6 { settings.drizzle = Int(args[6]) ?? 1 }
+    if ProcessInfo.processInfo.environment["DARKMODE"] == "nearest" { settings.calibration.darkMode = .nearest }
+    if ProcessInfo.processInfo.environment["DARKOPT"] == "0" { settings.calibration.optimizeDarkScale = false }
     let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "fit" }.sorted { $0.lastPathComponent < $1.lastPathComponent }.prefix(limit)
     var lastPhase = ""
@@ -65,6 +67,11 @@ if args.count > 1 && args[1] == "stack" {
     for rep in r.reports where !rep.accepted { print("  rejected \(rep.name): \(rep.reason ?? "")") }
     print(String(format: "done in %.1fs: %d frames, ref %@, crop %@, size %dx%d", r.elapsed, r.reports.filter { $0.accepted }.count, r.referenceName, String(describing: r.crop), r.image.width, r.image.height))
     try FITS.write(r.image, header: r.header, to: out)
+    let darks2 = Set(r.reports.compactMap { $0.dark }).count
+    let ks = r.reports.compactMap { $0.darkScale }
+    // Background noise of the result (luminance, sigma-clipped) — lower is better.
+    let (_, sky) = Stats.clippedMedianSigma(Stats.sample(r.image.luminance()), kappa: 2.5)
+    print(String(format: "result sky noise %.3f ADU · %d distinct darks · dark scale %.2f–%.2f", sky * 65535, darks2, ks.min() ?? 0, ks.max() ?? 0))
     let prev = Stretch.auto(r.image.downsampled(maxEdge: 1600), linked: false)
     try ImageExport.write(ImageExport.cgImage(prev)!, to: out.deletingPathExtension().appendingPathExtension("jpg"), type: .jpeg)
     let rej = r.rejectionMap.downsampled(maxEdge: 1600)
@@ -156,4 +163,18 @@ if args.count > 1 && args[1] == "stackall" {
     }
     print("final:", out.final.title, out.final.frameCount, out.final.totalExposure, "note:", out.note ?? "-")
     for r in out.all { print("  made:", r.title, r.frameCount) }
+}
+
+if args.count > 1 && args[1] == "darkmodel" {
+    let darks = DarkLibrary.scan(URL(fileURLWithPath: args[2]))
+    let t0 = Date()
+    let m = try DarkModel.fit(darks)
+    print(m.summary, String(format: "(fit %.1fs)", Date().timeIntervalSince(t0)))
+    for t in [false, true] {
+        print(t ? "--- with thermal term" : "--- two-term model")
+        let vs = try DarkModel.leaveOneOut(darks, thermalTerm: t)
+        for v in vs { print(v) }
+        let wins = vs.filter { $0.modelRMS < $0.nearestRMS }.count, hot = vs.filter { $0.modelHotRMS < $0.nearestHotRMS }.count
+        print("model better: all-pixels \(wins)/\(vs.count), hot-pixels \(hot)/\(vs.count); mean all \(String(format: "%.1f vs %.1f", vs.map(\.modelRMS).reduce(0,+)/Double(vs.count), vs.map(\.nearestRMS).reduce(0,+)/Double(vs.count))) hot \(String(format: "%.1f vs %.1f", vs.map(\.modelHotRMS).reduce(0,+)/Double(vs.count), vs.map(\.nearestHotRMS).reduce(0,+)/Double(vs.count)))")
+    }
 }

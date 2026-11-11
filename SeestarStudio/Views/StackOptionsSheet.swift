@@ -145,6 +145,15 @@ struct StackOptionsSheet: View {
             if ds.isEmpty {
                 Text("No master darks in your library yet — they're imported automatically from the Seestar's dark library. Frames will be calibrated with the sensor bias only.")
                     .font(.callout).foregroundStyle(Theme.warm)
+            } else if settings.calibration.darkMode == .modeled && DarkModel.canFit(ds) {
+                let ts = ds.map { $0.temperature }, es = Set(ds.map { $0.exposure })
+                Text("A per-pixel thermal model is fitted to all \(ds.count) master darks (\(String(format: "%.0f–%.0f °C", ts.min()!, ts.max()!)), \(es.sorted().map { "\($0.formatted())s" }.joined(separator: ", "))), and a dark is synthesised for every frame's exact exposure and sensor temperature.")
+                    .font(.callout).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                let outside = need.filter { e in e < (es.min() ?? 0) * 0.9 || e > (es.max() ?? 0) * 1.1 }
+                if !outside.isEmpty {
+                    Text("\(outside.map { "\($0.formatted())s" }.joined(separator: ", ")) is outside the darks' exposure range — those frames use the nearest master instead.")
+                        .font(.caption).foregroundStyle(Theme.warm)
+                }
             } else {
                 ForEach(Array(need).sorted(), id: \.self) { e in
                     let matching = ds.filter { abs($0.exposure - e) < 0.01 }
@@ -198,6 +207,9 @@ struct StackOptionsSheet: View {
                 Text("Calibration")
                 VStack(alignment: .leading) {
                     Toggle("Subtract master darks", isOn: $settings.calibration.useDarks)
+                    Picker("Dark frames", selection: $settings.calibration.darkMode) {
+                        ForEach(DarkMode.allCases) { Text($0.rawValue).tag($0) }
+                    }.frame(width: 380).disabled(!settings.calibration.useDarks)
                     Toggle("Optimise dark scaling (minimise noise)", isOn: $settings.calibration.optimizeDarkScale).disabled(!settings.calibration.useDarks)
                     Toggle("Cosmetic correction (hot & cold pixels)", isOn: $settings.calibration.cosmeticCorrection)
                 }

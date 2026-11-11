@@ -91,6 +91,17 @@ public final class Stacker: @unchecked Sendable {
 
     private var darkCache: [URL: MasterDark] = [:]
     private let darkLock = NSLock()
+    private var darkModels: [Set<URL>: DarkModel?] = [:]
+
+    /// The fitted dark model for a set of master darks (fitted once, shared by all frames).
+    func darkModel(_ darks: [DarkInfo]) -> DarkModel? {
+        let key = Set(darks.map { $0.url })
+        darkLock.lock(); defer { darkLock.unlock() }
+        if let m = darkModels[key] { return m }
+        let m = DarkModel.canFit(darks) ? try? DarkModel.fit(darks) : nil
+        darkModels[key] = m
+        return m
+    }
 
     public init(settings: StackSettings, cacheDir: URL, cancel: CancelToken, progress: @escaping (StackProgress) -> Void) {
         self.settings = settings; self.cacheDir = cacheDir; self.cancel = cancel; self.progress = progress
@@ -118,7 +129,12 @@ public final class Stacker: @unchecked Sendable {
         let pattern = BayerPattern(h.bayerPattern ?? "GRBG")
         var darkInfo: DarkInfo? = nil
         var md: MasterDark? = nil
-        if settings.calibration.useDarks, let d = DarkLibrary.best(for: h.exposure ?? 10, temperature: h.temperature ?? 20, in: f.darks) {
+        let exp = h.exposure ?? 10, temp = h.temperature ?? 20
+        if settings.calibration.useDarks && settings.calibration.darkMode == .modeled,
+           let model = darkModel(f.darks), model.covers(exposure: exp) {
+            md = model.master(exposure: exp, temperature: temp)
+            darkInfo = md?.info
+        } else if settings.calibration.useDarks, let d = DarkLibrary.best(for: exp, temperature: temp, in: f.darks) {
             darkInfo = d; md = masterDark(d)
         }
         if raw.channels == 3 {   // already colour (rare: Seestar stacks)
