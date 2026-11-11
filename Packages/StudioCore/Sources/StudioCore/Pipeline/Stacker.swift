@@ -14,6 +14,7 @@ public struct StackSettings: Codable, Hashable, Sendable {
     public var autoCrop = true
     public var excluded: Set<String> = []       // file names the user rejected manually
     public var fillGaps = true                  // replace uncovered (NaN) pixels with the background
+    public var combine = CombineOptions()       // used when sessions with different filters are stacked together
     public init() {}
 }
 
@@ -54,6 +55,8 @@ public struct StackProgress: Sendable {
     public var message: String
     public var preview: Image?           // low-res running stack (linear)
     public var reports: [FrameReport]?
+    public var stepIndex = 0             // multi-filter jobs: which sub-stack is running
+    public var stepCount = 1
 }
 
 public struct StackResult: Sendable {

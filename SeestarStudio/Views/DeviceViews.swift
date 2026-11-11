@@ -203,6 +203,16 @@ struct JobCard: View {
                         Button("Frame report…") { showFrames = true }
                     }
                 }
+                if let n = job.note { Label(n, systemImage: "info.circle").font(.caption).foregroundStyle(Theme.warm) }
+                if job.allResults.count > 1 {
+                    HStack {
+                        Text("Also made:").font(.caption).foregroundStyle(Theme.muted)
+                        ForEach(job.allResults.filter { $0.id != job.result?.id }) { r in
+                            Button(r.title.components(separatedBy: " · ").last ?? r.title) { openWindow(id: "studio", value: r.id) }
+                                .controlSize(.small)
+                        }
+                    }
+                }
                 if let rec = job.result {
                     HStack {
                         Button { openWindow(id: "studio", value: rec.id) } label: { Label("Open in Studio", systemImage: "wand.and.stars") }

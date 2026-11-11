@@ -143,3 +143,17 @@ if args.count > 1 && args[1] == "register" {
     try lib.registerSeestarStack(URL(fileURLWithPath: args[3]), target: args[4])
     print("registered")
 }
+
+if args.count > 1 && args[1] == "stackall" {
+    let lib = try Library(root: URL(fileURLWithPath: args[2]))
+    let sessions = lib.sessions(target: args[3])
+    print("sessions:", sessions.map { "\($0.night) \($0.filter) \($0.frameCount)" })
+    var last = ""
+    let out = try StackRunner.runAll(library: lib, target: args[3], sessions: sessions, settings: StackSettings(), mosaic: false,
+                                     title: "all nights", cancel: CancelToken()) { p in
+        let key = "\(p.stepIndex)/\(p.stepCount) \(p.phase.rawValue)"
+        if key != last { last = key; print("  [\(key)] \(p.message)") }
+    }
+    print("final:", out.final.title, out.final.frameCount, out.final.totalExposure, "note:", out.note ?? "-")
+    for r in out.all { print("  made:", r.title, r.frameCount) }
+}

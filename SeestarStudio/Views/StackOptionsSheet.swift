@@ -38,7 +38,7 @@ struct StackOptionsSheet: View {
             HStack {
                 Image(systemName: isMosaic ? "square.grid.3x3.fill" : "square.stack.3d.down.right.fill").font(.title).foregroundStyle(Theme.accent)
                 VStack(alignment: .leading) {
-                    Text(isMosaic ? "Build mosaic of \(target)" : "Stack \(target)").font(.title2.weight(.bold))
+                    Text(isMosaic ? "Build mosaic of \(target)" : (mixedFilters ? "Stack & combine \(target)" : "Stack \(target)")).font(.title2.weight(.bold))
                     Text("\(frames) frames · \(Fmt.duration(exposure)) · \(sessions.count) session\(sessions.count == 1 ? "" : "s")").foregroundStyle(Theme.muted)
                 }
             }
@@ -65,6 +65,7 @@ struct StackOptionsSheet: View {
                     .font(.callout).foregroundStyle(Theme.muted)
             }
 
+            if mixedFilters { combineSection }
             darkSummary
 
             DisclosureGroup("Advanced settings", isExpanded: $showAdvanced) {
@@ -80,13 +81,42 @@ struct StackOptionsSheet: View {
                     let job = isMosaic ? model.startMosaic(target: target, sessions: sessions, settings: settings)
                                        : model.startStack(target: target, sessions: sessions, settings: settings, title: t)
                     started(job)
-                } label: { Label(isMosaic ? "Build mosaic" : "Start stacking", systemImage: "play.fill").padding(.horizontal, 8) }
+                } label: { Label(isMosaic ? "Build mosaic" : (mixedFilters ? "Stack & combine" : "Start stacking"), systemImage: "play.fill").padding(.horizontal, 8) }
                 .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)
         .frame(width: 720)
         .background(Theme.panel)
+    }
+
+    var filters: [String] { Array(Set(sessions.map { $0.filter })).sorted() }
+    var mixedFilters: Bool { filters.count > 1 }
+    var canCombine: Bool { filters.contains("IRCUT") && filters.contains("LP") }
+
+    var combineSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(canCombine ? "IR-cut + LP: stacked separately, then combined" : "Different filters: each is stacked separately", systemImage: "square.2.layers.3d.top.filled")
+                .font(.headline)
+            ForEach(filters, id: \.self) { f in
+                let ss = sessions.filter { $0.filter == f }
+                Text("\(f == "IRCUT" ? "IR-cut" : f): \(ss.count) night\(ss.count == 1 ? "" : "s"), \(ss.reduce(0) { $0 + $1.frameCount }) frames, \(Fmt.duration(ss.reduce(0) { $0 + $1.totalExposure }))")
+                    .font(.callout).foregroundStyle(Theme.muted)
+            }
+            if canCombine {
+                Picker("Combine as", selection: $settings.combine.mode) {
+                    ForEach(CombineMode.allCases.filter { $0 != .bicolor }) { Text($0.rawValue).tag($0) }
+                }.frame(width: 320)
+                Text(settings.combine.mode.explanation).font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Text("Blend strength").font(.callout)
+                    Slider(value: $settings.combine.strength, in: 0...1.5).frame(width: 180)
+                    Text(String(format: "%.2f", settings.combine.strength)).monospacedDigit().font(.callout)
+                }
+                Text("You can re-blend later with “Combine IR-cut + LP…” on the target page.").font(.caption2).foregroundStyle(Theme.faint)
+            }
+        }
+        .card(padding: 12)
     }
 
     var defaultTitle: String {
@@ -98,6 +128,7 @@ struct StackOptionsSheet: View {
 
     func apply(_ p: Preset) {
         var s = StackSettings()
+        s.combine = settings.combine
         switch p {
         case .balanced: break
         case .detail: s.drizzle = 2

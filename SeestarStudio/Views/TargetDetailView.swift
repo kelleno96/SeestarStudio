@@ -59,11 +59,9 @@ struct TargetDetailView: View {
     func load() {
         sessions = model.library.sessions(target: targetName)
         stacks = model.library.stacks(target: targetName)
-        // Default selection: every non-mosaic session of the most common filter.
+        // Default selection: every non-mosaic session (any filter — mixed filters are stacked separately and combined).
         let normal = sessions.filter { !$0.isMosaic }
-        let pool = normal.isEmpty ? sessions : normal
-        let filters = Dictionary(grouping: pool, by: { $0.filter }).max { $0.value.reduce(0) { $0 + $1.totalExposure } < $1.value.reduce(0) { $0 + $1.totalExposure } }?.key
-        selected = Set(pool.filter { $0.filter == filters }.map { $0.id })
+        selected = Set((normal.isEmpty ? sessions : normal).map { $0.id })
     }
 
     // MARK: Hero
@@ -109,7 +107,8 @@ struct TargetDetailView: View {
                     Button {
                         showStackSheet = true
                     } label: {
-                        Label(chosenIsMosaic ? "Build mosaic…" : "Stack \(chosenFrames) frames…", systemImage: chosenIsMosaic ? "square.grid.3x3.fill" : "square.stack.3d.down.right.fill")
+                        Label(chosenIsMosaic ? "Build mosaic…" : (chosenMixesFilters ? "Stack & combine \(chosenFrames) frames…" : "Stack \(chosenFrames) frames…"),
+                              systemImage: chosenIsMosaic ? "square.grid.3x3.fill" : "square.stack.3d.down.right.fill")
                             .padding(.horizontal, 6)
                     }
                     .buttonStyle(.borderedProminent)
@@ -121,8 +120,8 @@ struct TargetDetailView: View {
                 }
             }
             if chosenMixesFilters {
-                Label("You're mixing IR-cut and LP (dual-band) sessions. They record very different colours — stack each filter separately, then use “Combine IR-cut + LP” below.", systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(Theme.warm)
+                Label("Mixed filters: IR-cut and LP nights are each stacked on their own, then combined automatically into one image. You'll get all three stacks.", systemImage: "square.2.layers.3d.top.filled")
+                    .font(.callout).foregroundStyle(Theme.accent)
                     .card(padding: 10)
             }
             VStack(spacing: 10) {
