@@ -35,7 +35,7 @@ struct TargetDetailView: View {
             if UserDefaults.standard.string(forKey: "combine") == targetName { showCombine = true }   // testing hook
         }
         .onChange(of: targetName) { load() }
-        .onChange(of: model.revision) { load() }
+        .onChange(of: model.revision) { load(resetSelection: false) }
         .sheet(isPresented: $showStackSheet) {
             StackOptionsSheet(target: targetName, sessions: chosen, isMosaic: chosenIsMosaic) { job in
                 showStackSheet = false
@@ -56,9 +56,15 @@ struct TargetDetailView: View {
         } message: { _ in Text("Frames still on your Seestar can be imported again later.") }
     }
 
-    func load() {
+    func load(resetSelection: Bool = true) {
         sessions = model.library.sessions(target: targetName)
         stacks = model.library.stacks(target: targetName)
+        if !resetSelection {
+            // Library refreshed (e.g. a stack finished): keep the user's choices, drop sessions that vanished.
+            let ids = Set(sessions.map { $0.id })
+            selected = selected.intersection(ids)
+            return
+        }
         // Default selection: every non-mosaic session (any filter — mixed filters are stacked separately and combined).
         let normal = sessions.filter { !$0.isMosaic }
         selected = Set((normal.isEmpty ? sessions : normal).map { $0.id })
@@ -165,30 +171,37 @@ struct SessionRow: View {
 
     var body: some View {
         HStack(spacing: 14) {
+            // One click target for selecting the night: checkmark, text and thumbnails.
+            // (Previously the checkmark *and* the row both toggled, so a click could select and unselect at once.)
             Button(action: toggle) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.title2).foregroundStyle(selected ? Theme.accent : Theme.faint)
-            }.buttonStyle(.plain)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text(Fmt.night(session.night)).font(.headline)
-                    FilterBadge(filter: session.filter)
-                    if session.isMosaic { StatPill(icon: "square.grid.3x3", text: "Mosaic", tint: Theme.warm) }
-                }
-                HStack(spacing: 8) {
-                    StatPill(icon: "camera.aperture", text: "\(session.frameCount) × \(session.exposure.formatted())s")
-                    StatPill(icon: "timer", text: Fmt.duration(session.totalExposure), tint: Theme.accent)
-                    if let a = session.start, let b = session.end {
-                        StatPill(icon: "clock", text: "\(Fmt.time(a))–\(Fmt.time(b))")
+                HStack(spacing: 14) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.title2).foregroundStyle(selected ? Theme.accent : Theme.faint)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            Text(Fmt.night(session.night)).font(.headline)
+                            FilterBadge(filter: session.filter)
+                            if session.isMosaic { StatPill(icon: "square.grid.3x3", text: "Mosaic", tint: Theme.warm) }
+                        }
+                        HStack(spacing: 8) {
+                            StatPill(icon: "camera.aperture", text: "\(session.frameCount) × \(session.exposure.formatted())s")
+                            StatPill(icon: "timer", text: Fmt.duration(session.totalExposure), tint: Theme.accent)
+                            if let a = session.start, let b = session.end {
+                                StatPill(icon: "clock", text: "\(Fmt.time(a))–\(Fmt.time(b))")
+                            }
+                        }
+                    }
+                    Spacer()
+                    HStack(spacing: 4) {
+                        ForEach(thumbs, id: \.self) { u in
+                            AsyncThumb(url: u, maxPixel: 200).frame(width: 46, height: 70).clipShape(RoundedRectangle(cornerRadius: 5))
+                        }
                     }
                 }
+                .contentShape(Rectangle())
             }
-            Spacer()
-            HStack(spacing: 4) {
-                ForEach(thumbs, id: \.self) { u in
-                    AsyncThumb(url: u, maxPixel: 200).frame(width: 46, height: 70).clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-            }
+            .buttonStyle(.plain)
+            .help(selected ? "Click to leave this night out" : "Click to include this night")
             Button(action: inspect) { Label("Frames", systemImage: "chart.xyaxis.line") }
             Menu {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([session.folder]) }
@@ -198,8 +211,6 @@ struct SessionRow: View {
         }
         .card(padding: 12)
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(selected ? Theme.accent.opacity(0.5) : .clear))
-        .contentShape(Rectangle())
-        .onTapGesture(perform: toggle)
         .task(id: session.id) {
             let fr = model.library.frames(session: session.id)
             let picks = stride(from: 0, to: fr.count, by: max(1, fr.count / 4)).prefix(4).compactMap { fr[$0].thumbnail }
