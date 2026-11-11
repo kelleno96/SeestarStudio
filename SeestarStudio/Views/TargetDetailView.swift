@@ -11,6 +11,7 @@ struct TargetDetailView: View {
     @State private var showStackSheet = false
     @State private var inspectSession: SessionRecord?
     @State private var confirmDeleteSession: SessionRecord?
+    @State private var showCombine = false
 
     var target: TargetSummary? { model.targets.first { $0.name == targetName } }
     var dso: DeepSkyObject? { Catalogs.shared.resolve(targetName) }
@@ -29,7 +30,10 @@ struct TargetDetailView: View {
             }
             .padding(28)
         }
-        .onAppear(perform: load)
+        .onAppear {
+            load()
+            if UserDefaults.standard.string(forKey: "combine") == targetName { showCombine = true }   // testing hook
+        }
         .onChange(of: targetName) { load() }
         .onChange(of: model.revision) { load() }
         .sheet(isPresented: $showStackSheet) {
@@ -40,6 +44,7 @@ struct TargetDetailView: View {
             }
             .environment(model)
         }
+        .sheet(isPresented: $showCombine) { CombineSheet(target: targetName, stacks: stacks).environment(model) }
         .sheet(item: $inspectSession) { s in
             SessionDetailView(session: s).environment(model)
         }
@@ -116,7 +121,7 @@ struct TargetDetailView: View {
                 }
             }
             if chosenMixesFilters {
-                Label("You're mixing IR-cut and LP (dual-band) sessions. They record very different colours — stack them separately for best results.", systemImage: "exclamationmark.triangle.fill")
+                Label("You're mixing IR-cut and LP (dual-band) sessions. They record very different colours — stack each filter separately, then use “Combine IR-cut + LP” below.", systemImage: "exclamationmark.triangle.fill")
                     .font(.callout).foregroundStyle(Theme.warm)
                     .card(padding: 10)
             }
@@ -134,7 +139,13 @@ struct TargetDetailView: View {
 
     var stacksSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: "Stacks", subtitle: stacks.isEmpty ? "Your master images will appear here." : "Click to open in the Studio.")
+            HStack(alignment: .bottom) {
+                SectionHeader(title: "Stacks", subtitle: stacks.isEmpty ? "Your master images will appear here." : "Click to open in the Studio.")
+                if !stacks.isEmpty {
+                    Button { showCombine = true } label: { Label("Combine IR-cut + LP…", systemImage: "square.2.layers.3d.top.filled") }
+                        .help("Blend a broadband (IR-cut) stack with a dual-band (LP) stack: Ha-boosted RGB, LP luminance, or bicolor")
+                }
+            }
             if !stacks.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 340), spacing: 16)], spacing: 16) {
                     ForEach(stacks) { s in StackCard(stack: s) { openWindow(id: "studio", value: s.id) } }

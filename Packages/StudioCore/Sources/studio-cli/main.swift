@@ -119,3 +119,27 @@ if args.count > 1 && args[1] == "e2e" {
     let h = try FITS.readHeader(rec.fits)
     print("solved:", WCS.hasSolution(h), h["SOLVSTAR"] ?? "-", h["SOLVRMS"] ?? "-")
 }
+
+if args.count > 1 && args[1] == "combine" {
+    func load(_ p: String) throws -> (Image, FITSHeader) {
+        var (i, h) = try FITS.read(URL(fileURLWithPath: p))
+        if i.channels == 1, let pat = h.bayerPattern { i = GPU.shared.debayer(i, pattern: pat) }
+        return (i, h)
+    }
+    let t0 = Date()
+    let c = try StackCombiner(base: try load(args[2]), overlay: try load(args[3]))
+    print(c.alignment, String(format: "%.2fs", Date().timeIntervalSince(t0)))
+    for m in CombineMode.allCases {
+        var o = CombineOptions(); o.mode = m
+        let img = c.combine(o)
+        let out = URL(fileURLWithPath: args[4] + "_\(m == .haRGB ? "hargb" : m == .lpLuminance ? "lum" : "hoo").jpg")
+        try ImageExport.write(ImageExport.cgImage(Stretch.auto(img.downsampled(maxEdge: 900), linked: true))!, to: out, type: .jpeg)
+    }
+    print("ok")
+}
+
+if args.count > 1 && args[1] == "register" {
+    let lib = try Library(root: URL(fileURLWithPath: args[2]))
+    try lib.registerSeestarStack(URL(fileURLWithPath: args[3]), target: args[4])
+    print("registered")
+}
