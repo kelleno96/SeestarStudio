@@ -91,6 +91,7 @@ struct TargetCard: View {
             }
             .frame(height: 190)
             .clipped()
+            .contentShape(Rectangle())
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     StatPill(icon: "timer", text: Fmt.duration(target.totalExposure), tint: Theme.accent)

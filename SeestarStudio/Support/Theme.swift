@@ -86,17 +86,23 @@ struct AsyncThumb: View {
     @State private var image: NSImage?
 
     var body: some View {
-        ZStack {
-            Rectangle().fill(LinearGradient(colors: [Theme.panel, Theme.card], startPoint: .top, endPoint: .bottom))
-            if let image {
-                Image(nsImage: image).resizable().aspectRatio(contentMode: contentMode)
-                    .transition(.opacity)
-            } else {
-                Image(systemName: "sparkles").font(.title2).foregroundStyle(Theme.faint)
+        // The rectangle defines the layout size; the (possibly much larger) filled image is an overlay that
+        // can't affect layout or hit-testing. Clipping alone only hides overflow visually — the overflowing
+        // image would still capture hovers and clicks over neighbouring views.
+        Rectangle()
+            .fill(LinearGradient(colors: [Theme.panel, Theme.card], startPoint: .top, endPoint: .bottom))
+            .overlay {
+                if let image {
+                    Image(nsImage: image).resizable().aspectRatio(contentMode: contentMode)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                } else {
+                    Image(systemName: "sparkles").font(.title2).foregroundStyle(Theme.faint)
+                }
             }
-        }
-        .clipped()
-        .task(id: url) {
+            .clipped()
+            .contentShape(Rectangle())
+            .task(id: url) {
             guard let url else { image = nil; return }
             let i = await ImageCache.shared.image(url, maxPixel: maxPixel)
             withAnimation(.easeOut(duration: 0.2)) { image = i }
