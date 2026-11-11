@@ -1,0 +1,222 @@
+import SwiftUI
+import StudioCore
+
+struct FramingTool: View {
+    @Bindable var studio: StudioModel
+    @State private var margins: [Float] = [0, 0, 0, 0]   // left, right, top, bottom (fraction)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button { studio.recipe.rotation = (studio.recipe.rotation + 270) % 360 } label: { Image(systemName: "rotate.left") }.help("Rotate left")
+                Button { studio.recipe.rotation = (studio.recipe.rotation + 90) % 360 } label: { Image(systemName: "rotate.right") }.help("Rotate right")
+                Button { studio.recipe.flipHorizontal.toggle() } label: { Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right") }.help("Mirror")
+                Spacer()
+                Text("\(studio.recipe.rotation)°").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
+            }
+            Text("Crop").font(.caption.weight(.semibold))
+            SliderRow(label: "Left", value: binding(0), range: 0...0.45)
+            SliderRow(label: "Right", value: binding(1), range: 0...0.45)
+            SliderRow(label: "Top", value: binding(2), range: 0...0.45)
+            SliderRow(label: "Bottom", value: binding(3), range: 0...0.45)
+            Button("Clear crop") { margins = [0, 0, 0, 0]; apply() }.buttonStyle(.borderless).font(.caption)
+        }
+        .onAppear(perform: readBack)
+    }
+
+    func binding(_ i: Int) -> Binding<Float> {
+        Binding(get: { margins[i] }, set: { margins[i] = $0; apply() })
+    }
+
+    func readBack() {
+        let (w, h) = studio.masterSize
+        guard w > 0, let c = studio.recipe.crop else { return }
+        margins = [Float(c.x) / Float(w), Float(w - c.x - c.width) / Float(w),
+                   Float(h - c.y - c.height) / Float(h), Float(c.y) / Float(h)]
+    }
+
+    func apply() {
+        let (w, h) = studio.masterSize
+        guard w > 0 else { return }
+        if margins.allSatisfy({ $0 == 0 }) { studio.recipe.crop = nil; return }
+        // "Top" in display = high row numbers in file order.
+        let x = Int(Float(w) * margins[0]), right = Int(Float(w) * margins[1])
+        let bottom = Int(Float(h) * margins[3]), top = Int(Float(h) * margins[2])
+        studio.recipe.crop = PixelRect(x: x, y: bottom, width: max(16, w - x - right), height: max(16, h - top - bottom))
+    }
+}
+
+struct BackgroundTool: View {
+    @Binding var recipe: EditRecipe
+    var samples: Int
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Removes light pollution, moonlight and vignetting by fitting a smooth surface to the sky between stars and nebulae.")
+                .font(.caption).foregroundStyle(Theme.muted)
+            Picker("Model", selection: $recipe.background.degree) {
+                Text("Gentle").tag(1); Text("Normal").tag(2); Text("Strong").tag(3); Text("Very strong").tag(4)
+            }.pickerStyle(.segmented)
+            Stepper("Sample grid: \(recipe.background.gridSize)", value: $recipe.background.gridSize, in: 6...32, step: 2).font(.caption)
+            SliderRow(label: "Nebula protection", value: $recipe.background.tolerance, range: 0.3...3)
+            Picker("Correction", selection: $recipe.background.subtract) { Text("Subtract (gradients)").tag(true); Text("Divide (vignetting)").tag(false) }
+                .pickerStyle(.radioGroup).font(.caption)
+            if samples > 0 { Text("\(samples) sky samples used").font(.caption2).foregroundStyle(Theme.faint) }
+        }
+    }
+}
+
+struct ColorTool: View {
+    @Binding var recipe: EditRecipe
+    var report: ProcessInfoReport
+    var solved: Bool
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("", selection: $recipe.colorMode) { ForEach(ColorCalibrationMode.allCases) { Text($0.rawValue).tag($0) } }.labelsHidden()
+            if recipe.colorMode == .photometric && !solved {
+                Text("Waiting for the plate solution… (falls back to average star colour)").font(.caption).foregroundStyle(Theme.warm)
+            }
+            if let m = report.colorMethod { Text(m).font(.caption).foregroundStyle(Theme.muted) }
+            if let f = report.colorFactors, f.count == 3 {
+                HStack(spacing: 10) {
+                    ForEach(0..<3, id: \.self) { i in
+                        Text(String(format: "%@ ×%.2f", ["R", "G", "B"][i], f[i])).font(.caption.monospacedDigit())
+                            .foregroundStyle([Color.red, .green, .blue][i].opacity(0.9))
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct DeconvTool: View {
+    @Binding var recipe: EditRecipe
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Sharpens stars and fine detail by reversing the blur from the atmosphere and optics (Richardson–Lucy, PSF measured from your stars).")
+                .font(.caption).foregroundStyle(Theme.muted)
+            Stepper("Iterations: \(recipe.sharpen.iterations)", value: $recipe.sharpen.iterations, in: 5...60, step: 5).font(.caption)
+            SliderRow(label: "Strength", value: $recipe.sharpen.deconvStrength, range: 0...1)
+        }
+    }
+}
+
+struct StretchTool: View {
+    @Binding var recipe: EditRecipe
+    var info: String?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("", selection: $recipe.stretch.mode) { ForEach(StretchMode.allCases) { Text($0.rawValue).tag($0) } }.labelsHidden()
+            SliderRow(label: "Sky brightness", value: $recipe.stretch.targetBackground, range: 0.05...0.4)
+            switch recipe.stretch.mode {
+            case .auto:
+                Toggle("Link channels", isOn: $recipe.stretch.linked).font(.caption)
+            case .ghs:
+                SliderRow(label: "Stretch (D)", value: $recipe.stretch.ghsD, range: 0...10)
+                SliderRow(label: "Intensity focus (b)", value: $recipe.stretch.ghsB, range: -1...15, format: "%.1f")
+                SliderRow(label: "Protect shadows", value: $recipe.stretch.ghsLP, range: 0...1)
+                SliderRow(label: "Protect highlights", value: $recipe.stretch.ghsHP, range: 0.5...1)
+            case .arcsinh:
+                SliderRow(label: "Stretch factor", value: $recipe.stretch.asinhFactor, range: 5...500, format: "%.0f")
+            }
+            if let i = info { Text(i).font(.caption2.monospacedDigit()).foregroundStyle(Theme.faint) }
+        }
+    }
+}
+
+struct StarsTool: View {
+    @Binding var recipe: EditRecipe
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Separates stars from the nebula so you can shrink, dim or remove them.").font(.caption).foregroundStyle(Theme.muted)
+            Toggle("Starless (remove all stars)", isOn: $recipe.stars.removeStars).font(.caption)
+            SliderRow(label: "Star brightness", value: $recipe.stars.starIntensity, range: 0...1.5).disabled(recipe.stars.removeStars)
+            SliderRow(label: "Star reduction", value: $recipe.stars.reduction, range: 0...1).disabled(recipe.stars.removeStars)
+            SliderRow(label: "Mask size", value: $recipe.stars.maskGrowth, range: 0.6...2)
+        }
+    }
+}
+
+struct DenoiseTool: View {
+    @Binding var recipe: EditRecipe
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SliderRow(label: "Luminance", value: $recipe.denoise.luminance, range: 0...1)
+            SliderRow(label: "Color noise", value: $recipe.denoise.chrominance, range: 0...1)
+            SliderRow(label: "Detail protection", value: $recipe.denoise.detailProtection, range: 0...1)
+        }
+    }
+}
+
+struct FinishTool: View {
+    @Binding var recipe: EditRecipe
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            CurveEditor(points: $recipe.tone.curve).frame(height: 150)
+            HStack {
+                Button("Linear") { recipe.tone.curve = [CurvePoint(0, 0), CurvePoint(1, 1)] }
+                Button("Gentle S") { recipe.tone.curve = [CurvePoint(0, 0), CurvePoint(0.25, 0.2), CurvePoint(0.75, 0.82), CurvePoint(1, 1)] }
+                Button("Lift faint") { recipe.tone.curve = [CurvePoint(0, 0), CurvePoint(0.2, 0.27), CurvePoint(1, 1)] }
+            }.buttonStyle(.borderless).font(.caption)
+            SliderRow(label: "Black point", value: $recipe.tone.blackPoint, range: 0...0.3, format: "%.3f")
+            SliderRow(label: "White point", value: $recipe.tone.whitePoint, range: 0.6...1, format: "%.3f")
+            SliderRow(label: "Contrast", value: $recipe.tone.contrast, range: -0.5...1)
+            SliderRow(label: "Saturation", value: $recipe.tone.saturation, range: 0...3)
+            SliderRow(label: "Vibrance", value: $recipe.tone.vibrance, range: 0...2)
+            SliderRow(label: "Hue", value: $recipe.tone.hueShift, range: -30...30, format: "%.0f°")
+            SliderRow(label: "Darken sky", value: $recipe.tone.backgroundDarken, range: 0...1)
+            SliderRow(label: "Protect bright cores (HDR)", value: $recipe.sharpen.hdr, range: 0...1)
+            Divider()
+            SliderRow(label: "Fine detail", value: $recipe.sharpen.detail, range: -0.5...1.5)
+            SliderRow(label: "Structure", value: $recipe.sharpen.structure, range: -0.5...1.5)
+        }
+    }
+}
+
+/// Drag points to shape the tone curve; double-click to add, right-click a point to remove.
+struct CurveEditor: View {
+    @Binding var points: [CurvePoint]
+    @State private var dragging: Int?
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            Canvas { ctx, sz in
+                for i in 1..<4 {
+                    let x = sz.width * CGFloat(i) / 4, y = sz.height * CGFloat(i) / 4
+                    var g = Path(); g.move(to: CGPoint(x: x, y: 0)); g.addLine(to: CGPoint(x: x, y: sz.height))
+                    g.move(to: CGPoint(x: 0, y: y)); g.addLine(to: CGPoint(x: sz.width, y: y))
+                    ctx.stroke(g, with: .color(.white.opacity(0.07)))
+                }
+                let lut = Tone.lut(points)
+                var p = Path()
+                for (i, v) in lut.enumerated() where i % 8 == 0 || i == lut.count - 1 {
+                    let pt = CGPoint(x: sz.width * CGFloat(i) / 1023, y: sz.height * (1 - CGFloat(v)))
+                    if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+                }
+                ctx.stroke(p, with: .color(Theme.accent), lineWidth: 2)
+                for pt in points {
+                    let c = CGPoint(x: sz.width * CGFloat(pt.x), y: sz.height * CGFloat(1 - pt.y))
+                    ctx.fill(Path(ellipseIn: CGRect(x: c.x - 4, y: c.y - 4, width: 8, height: 8)), with: .color(.white))
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.35)))
+            .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+                let x = Float(min(1, max(0, g.location.x / size.width))), y = Float(min(1, max(0, 1 - g.location.y / size.height)))
+                if dragging == nil {
+                    dragging = points.enumerated().min { hypot(CGFloat($0.element.x - x) * size.width, CGFloat($0.element.y - y) * size.height) < hypot(CGFloat($1.element.x - x) * size.width, CGFloat($1.element.y - y) * size.height) }
+                        .flatMap { hypot(CGFloat($0.element.x - x) * size.width, CGFloat($0.element.y - y) * size.height) < 14 ? $0.offset : nil }
+                    if dragging == nil {
+                        points.append(CurvePoint(x, y)); points.sort { $0.x < $1.x }
+                        dragging = points.firstIndex { $0.x == x && $0.y == y }
+                    }
+                }
+                if let i = dragging, i < points.count {
+                    let isEnd = i == 0 || i == points.count - 1
+                    let lo = i > 0 ? points[i - 1].x + 0.01 : 0, hi = i < points.count - 1 ? points[i + 1].x - 0.01 : 1
+                    points[i] = CurvePoint(isEnd ? points[i].x : min(hi, max(lo, x)), y)
+                }
+            }.onEnded { _ in dragging = nil })
+            .contextMenu { Button("Reset curve") { points = [CurvePoint(0, 0), CurvePoint(1, 1)] } }
+        }
+    }
+}

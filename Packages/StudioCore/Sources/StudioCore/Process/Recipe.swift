@@ -1,0 +1,248 @@
+import Foundation
+
+public enum StretchMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case auto = "Auto (screen stretch)"
+    case ghs = "Generalized hyperbolic"
+    case arcsinh = "Arcsinh (colour-preserving)"
+    public var id: String { rawValue }
+}
+
+public struct StretchOptions: Codable, Hashable, Sendable {
+    public var mode: StretchMode = .auto
+    public var targetBackground: Float = 0.15
+    public var linked = false
+    // GHS
+    public var ghsD: Float = 3.5
+    public var ghsB: Float = 6
+    public var ghsSP: Float = -1          // -1 = automatic (background level)
+    public var ghsLP: Float = 0
+    public var ghsHP: Float = 1
+    // arcsinh
+    public var asinhFactor: Float = 80
+    public var asinhBlack: Float = -1     // -1 = automatic
+    public init() {}
+}
+
+/// A non-destructive edit: everything applied on top of the linear master, in a fixed, sensible order.
+public struct EditRecipe: Codable, Hashable, Sendable {
+    public var rotation = 0               // 0/90/180/270
+    public var flipHorizontal = false
+    public var crop: PixelRect? = nil     // in master pixel coordinates (file order)
+
+    public var backgroundEnabled = true
+    public var background = BackgroundOptions()
+
+    public var colorEnabled = true
+    public var colorMode: ColorCalibrationMode = .photometric
+
+    public var deconvEnabled = false
+    public var sharpen = SharpenOptions()
+
+    public var stretch = StretchOptions()
+
+    public var starsEnabled = false
+    public var stars = StarOptions()
+
+    public var denoiseEnabled = true
+    public var denoise = DenoiseOptions()
+
+    public var tone = ToneOptions()
+
+    public init() {}
+
+    enum Stage: Int, CaseIterable { case geometry, background, color, deconv, stretch, stars, denoise, detail, tone }
+
+    /// Hash of the recipe up to and including a stage (for caching).
+    func key(through s: Stage) -> Int {
+        var h = Hasher()
+        h.combine(rotation); h.combine(flipHorizontal); h.combine(crop)
+        if s.rawValue >= Stage.background.rawValue { h.combine(backgroundEnabled); if backgroundEnabled { h.combine(background) } }
+        if s.rawValue >= Stage.color.rawValue { h.combine(colorEnabled); if colorEnabled { h.combine(colorMode) } }
+        if s.rawValue >= Stage.deconv.rawValue { h.combine(deconvEnabled); if deconvEnabled { h.combine(sharpen.iterations); h.combine(sharpen.psfFWHM); h.combine(sharpen.deconvStrength) } }
+        if s.rawValue >= Stage.stretch.rawValue { h.combine(stretch) }
+        if s.rawValue >= Stage.stars.rawValue { h.combine(starsEnabled); if starsEnabled { h.combine(stars) } }
+        if s.rawValue >= Stage.denoise.rawValue { h.combine(denoiseEnabled); if denoiseEnabled { h.combine(denoise) } }
+        if s.rawValue >= Stage.detail.rawValue { h.combine(sharpen.detail); h.combine(sharpen.structure); h.combine(sharpen.hdr) }
+        if s.rawValue >= Stage.tone.rawValue { h.combine(tone) }
+        return h.finalize()
+    }
+}
+
+public struct ProcessInfoReport: Sendable {
+    public var colorMethod: String?
+    public var colorFactors: [Float]?
+    public var backgroundSamples: [BackgroundSample] = []
+    public var stretchParams: String?
+    public init() {}
+}
+
+/// Applies an EditRecipe to a linear master with per-stage caching, so moving a late slider is instant.
+public final class StudioPipeline: @unchecked Sendable {
+    public let source: Image                 // linear master (possibly a preview proxy)
+    public let header: FITSHeader
+    public let solution: PlateSolution?
+    private var cache: [EditRecipe.Stage: (Int, Image)] = [:]
+    private var starLayers: (Int, Image, Image)? = nil
+    public private(set) var report = ProcessInfoReport()
+    private let lock = NSLock()
+    /// Ratio between this pipeline's pixels and the master's (proxy scale).
+    public let scale: Double
+
+    public init(source: Image, header: FITSHeader, solution: PlateSolution?, scale: Double = 1) {
+        self.source = source; self.header = header; self.solution = solution; self.scale = scale
+    }
+
+    /// Geometry applied to the image (crop happens in master coordinates, scaled for proxies).
+    func geometry(_ img: Image, _ r: EditRecipe) -> Image {
+        var out = img
+        if let c = r.crop {
+            out = out.cropped(PixelRect(x: Int(Double(c.x) * scale), y: Int(Double(c.y) * scale),
+                                        width: Int(Double(c.width) * scale), height: Int(Double(c.height) * scale)))
+        }
+        return out
+    }
+
+    public func render(_ r: EditRecipe, cancel: CancelToken? = nil) -> Image {
+        lock.lock(); defer { lock.unlock() }
+        func cached(_ s: EditRecipe.Stage, _ make: () -> Image) -> Image {
+            let k = r.key(through: s)
+            if let c = cache[s], c.0 == k { return c.1 }
+            let v = make()
+            cache[s] = (k, v)
+            return v
+        }
+        let g = cached(.geometry) { geometry(source, r) }
+        let bg = cached(.background) {
+            guard r.backgroundEnabled else { return g }
+            let res = BackgroundExtraction.run(g, options: r.background)
+            report.backgroundSamples = res.samples
+            return res.corrected
+        }
+        let col = cached(.color) {
+            guard r.colorEnabled, bg.channels == 3 else { return bg }
+            // The plate solution refers to the uncropped master; shift star positions for crops/proxies.
+            var sol = solution
+            if let s = solution {
+                let cx = Double(r.crop?.x ?? 0), cy = Double(r.crop?.y ?? 0)
+                var adj = s
+                adj.pairs = s.pairs.map { p in
+                    var st = p.star
+                    st.x = (st.x - cx) * scale; st.y = (st.y - cy) * scale; st.fwhm *= scale
+                    return (st, p.catalog)
+                }.filter { $0.star.x > 5 && $0.star.y > 5 && $0.star.x < Double(bg.width - 5) && $0.star.y < Double(bg.height - 5) }
+                sol = adj
+            }
+            let res = ColorCalibration.calibrate(bg, mode: r.colorMode, solution: sol)
+            report.colorMethod = res.method; report.colorFactors = res.factors
+            return res.image
+        }
+        let dc = cached(.deconv) {
+            guard r.deconvEnabled else { return col }
+            var o = r.sharpen
+            if o.psfFWHM > 0 { o.psfFWHM *= scale }
+            return Sharpen.deconvolve(col, o)
+        }
+        let st = cached(.stretch) { applyStretch(dc, r.stretch) }
+        let stars = cached(.stars) {
+            guard r.starsEnabled else { return st }
+            let key = r.key(through: .stretch) ^ Int(r.stars.maskGrowth * 1000)
+            let layers: (Image, Image)
+            if let s = starLayers, s.0 == key { layers = (s.1, s.2) }
+            else { let sep = StarTools.separate(st, growth: r.stars.maskGrowth); starLayers = (key, sep.starless, sep.stars); layers = sep }
+            let intensity = r.stars.removeStars ? 0 : r.stars.starIntensity
+            return StarTools.recombine(starless: layers.0, stars: layers.1, intensity: intensity, reduction: r.stars.reduction)
+        }
+        let dn = cached(.denoise) { r.denoiseEnabled ? Denoise.run(stars, r.denoise) : stars }
+        let dt = cached(.detail) { Sharpen.detail(dn, r.sharpen) }
+        let tn = cached(.tone) { Tone.apply(dt, r.tone) }
+        return orient(tn, r)
+    }
+
+    /// Only the linear stages (crop, background, colour, deconvolution) — for exporting a linear FITS.
+    public func renderLinear(_ r: EditRecipe) -> Image {
+        var lin = r
+        lin.stretch = StretchOptions()
+        let full = render(lin)   // populates caches
+        _ = full
+        lock.lock(); defer { lock.unlock() }
+        let img = cache[.deconv]?.1 ?? cache[.color]?.1 ?? cache[.background]?.1 ?? source
+        return orient(img, r)
+    }
+
+    func orient(_ img: Image, _ r: EditRecipe) -> Image {
+        var out = img
+        if r.flipHorizontal { out = out.flippedHorizontally() }
+        switch ((r.rotation % 360) + 360) % 360 {
+        case 90: out = out.rotated90(clockwise: true)
+        case 180: out = out.rotated90(clockwise: true).rotated90(clockwise: true)
+        case 270: out = out.rotated90(clockwise: false)
+        default: break
+        }
+        return out
+    }
+
+    func applyStretch(_ img: Image, _ o: StretchOptions) -> Image {
+        switch o.mode {
+        case .auto:
+            let p = Stretch.autoSTF(img, targetBackground: o.targetBackground, linked: o.linked)
+            report.stretchParams = "shadows \(p.shadows.map { String(format: "%.4f", $0) }.joined(separator: "/")) · midtones \(p.midtones.map { String(format: "%.4f", $0) }.joined(separator: "/"))"
+            return Stretch.apply(img, p)
+        case .ghs:
+            let lum = img.luminance()
+            let (bgm, bgs) = Stats.clippedMedianSigma(Stats.sample(lum))
+            let sp = o.ghsSP >= 0 ? o.ghsSP : max(0, bgm)
+            // Normalise: black point slightly under the background so the sky isn't clipped.
+            let black = max(0, bgm - 3 * bgs)
+            let white = max(black + 1e-3, Stats.sample(lum).sorted().last ?? 1)
+            var out = img
+            let spN = (sp - black) / (white - black)
+            out.mapInPlace { v in
+                let x = min(1, max(0, (v - black) / (white - black)))
+                return Stretch.ghs(x, D: o.ghsD, b: o.ghsB, SP: spN, LP: o.ghsLP * spN, HP: o.ghsHP)
+            }
+            report.stretchParams = String(format: "D %.2f · b %.1f · SP %.4f", o.ghsD, o.ghsB, spN)
+            return out
+        case .arcsinh:
+            let lum = img.luminance()
+            let (bgm, bgs) = Stats.clippedMedianSigma(Stats.sample(lum))
+            let black = o.asinhBlack >= 0 ? o.asinhBlack : max(0, bgm - 2.5 * bgs)
+            // Normalise to the brightest values first.
+            var norm = img
+            let hi = max(1e-3, Stats.sample(lum).sorted()[Int(Double(Stats.sample(lum).count - 1) * 0.9995)])
+            norm.mapInPlace { $0 / hi }
+            let s = Stretch.arcsinh(norm, factor: o.asinhFactor, blackPoint: black / hi)
+            // Follow with a gentle auto-STF so the sky lands at a pleasant level.
+            let p = Stretch.autoSTF(s, targetBackground: o.targetBackground, shadowsClip: -2.8, linked: true)
+            report.stretchParams = String(format: "factor %.0f · black %.5f", o.asinhFactor, black)
+            return Stretch.apply(s, p)
+        }
+    }
+
+    public func clearCache() { lock.lock(); cache = [:]; starLayers = nil; lock.unlock() }
+}
+
+extension Image {
+    public func flippedHorizontally() -> Image {
+        var out = self
+        for c in 0..<channels { for y in 0..<height {
+            let b = c * planeSize + y * width
+            for x in 0..<width { out.data[b + x] = data[b + width - 1 - x] }
+        } }
+        return out
+    }
+
+    /// Rotate 90° in *display* orientation (display flips rows, so directions are swapped in file order).
+    public func rotated90(clockwise: Bool) -> Image {
+        var out = [Float](repeating: 0, count: data.count)
+        let w = width, h = height, nw = h, nh = w
+        for c in 0..<channels {
+            let sb = c * planeSize, db = c * planeSize
+            for y in 0..<h { for x in 0..<w {
+                // file-order rotation; display is vertically flipped so swap direction
+                let (nx, ny) = clockwise ? (y, w - 1 - x) : (h - 1 - y, x)
+                out[db + ny * nw + nx] = data[sb + y * w + x]
+            } }
+        }
+        return Image(width: nw, height: nh, channels: channels, data: out)
+    }
+}
