@@ -43,26 +43,31 @@ struct StackOptionsSheet: View {
                 }
             }
 
-            if !isMosaic {
-                HStack(spacing: 12) {
-                    ForEach(Preset.allCases) { p in
-                        Button { preset = p; apply(p) } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Image(systemName: p.icon).font(.title2)
-                                Text(p.rawValue).font(.headline)
-                                Text(p.blurb).font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 0)
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 120, alignment: .topLeading)
-                            .padding(12)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(preset == p ? Theme.accent.opacity(0.16) : Theme.card))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(preset == p ? Theme.accent : Theme.stroke))
-                        }.buttonStyle(.plain)
+            if isMosaic {
+                Label("Mosaic nights are included: frames are grouped into panels by where the telescope pointed. Each panel is stacked with the settings below and plate-solved, then everything is reprojected onto one canvas with matched backgrounds and invisible seams.", systemImage: "square.grid.3x3")
+                    .font(.callout).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 12) {
+                ForEach(Preset.allCases) { p in
+                    let unavailable = isMosaic && p == .detail
+                    Button { preset = p; apply(p) } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(systemName: p.icon).font(.title2)
+                            Text(p.rawValue).font(.headline)
+                            Text(unavailable ? "Drizzle isn't available for mosaics yet." : p.blurb)
+                                .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 120, alignment: .topLeading)
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(preset == p ? Theme.accent.opacity(0.16) : Theme.card))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(preset == p ? Theme.accent : Theme.stroke))
+                        .contentShape(RoundedRectangle(cornerRadius: 12))
                     }
+                    .buttonStyle(.plain)
+                    .disabled(unavailable)
+                    .opacity(unavailable ? 0.45 : 1)
                 }
-            } else {
-                Label("Frames are grouped into panels by where the telescope pointed. Each panel is stacked and plate-solved, then everything is reprojected onto one canvas with matched backgrounds and invisible seams.", systemImage: "info.circle")
-                    .font(.callout).foregroundStyle(Theme.muted)
             }
 
             if mixedFilters { combineSection }
