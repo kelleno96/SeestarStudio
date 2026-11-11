@@ -8,6 +8,6 @@ xcodebuild -project SeestarStudio.xcodeproj -scheme SeestarStudio -configuration
   -derivedDataPath build -destination 'platform=macOS' build | grep -E "error:|BUILD" || true
 mkdir -p ~/Applications
 rm -rf ~/Applications/"Seestar Studio.app"
-cp -R build/Build/Products/Release/SeestarStudio.app ~/Applications/"Seestar Studio.app"
+mv build/Build/Products/Release/SeestarStudio.app ~/Applications/"Seestar Studio.app"   # move, so only one copy exists
 echo "Installed ~/Applications/Seestar Studio.app"
 [[ "$1" == "--no-open" ]] || open ~/Applications/"Seestar Studio.app"
