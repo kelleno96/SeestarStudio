@@ -110,6 +110,7 @@ struct StretchTool: View {
             switch recipe.stretch.mode {
             case .auto:
                 Toggle("Link channels", isOn: $recipe.stretch.linked).font(.caption)
+                    .help("Unlinked stretches each channel to its own background median, which erases the colour calibration.")
             case .ghs:
                 SliderRow(label: "Stretch (D)", value: $recipe.stretch.ghsD, range: 0...10)
                 SliderRow(label: "Intensity focus (b)", value: $recipe.stretch.ghsB, range: -1...15, format: "%.1f")
@@ -149,6 +150,7 @@ struct DenoiseTool: View {
 
 struct FinishTool: View {
     @Binding var recipe: EditRecipe
+    var toneInfo: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             CurveEditor(points: $recipe.tone.curve).frame(height: 150)
@@ -164,7 +166,13 @@ struct FinishTool: View {
             SliderRow(label: "Vibrance", value: $recipe.tone.vibrance, range: 0...2)
             SliderRow(label: "Hue", value: $recipe.tone.hueShift, range: -30...30, format: "%.0f°")
             SliderRow(label: "Darken sky", value: $recipe.tone.backgroundDarken, range: 0...1)
-            SliderRow(label: "Protect bright cores (HDR)", value: $recipe.sharpen.hdr, range: 0...1)
+            Divider()
+            Text("Local tone map compresses large bright masses (galaxy cores, dense nebulae) by the brightness of their surroundings, so stars and fine detail are left alone.")
+                .font(.caption).foregroundStyle(Theme.muted)
+            SliderRow(label: "Local tone map", value: $recipe.toneMap.amount, range: 0...1)
+            SliderRow(label: "Neighbourhood size", value: $recipe.toneMap.scale, range: 0.02...0.6)
+            SliderRow(label: "Knee (-1 = auto)", value: $recipe.toneMap.knee, range: -1...0.7, format: "%.2f")
+            if let i = toneInfo { Text(i).font(.caption2.monospacedDigit()).foregroundStyle(Theme.faint) }
             Divider()
             SliderRow(label: "Fine detail", value: $recipe.sharpen.detail, range: -0.5...1.5)
             SliderRow(label: "Structure", value: $recipe.sharpen.structure, range: -0.5...1.5)

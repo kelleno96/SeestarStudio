@@ -92,7 +92,7 @@ struct Inspector: View {
                 ToolCard(title: "Stretch", icon: "chart.line.uptrend.xyaxis", open: $open) { StretchTool(recipe: $studio.recipe, info: studio.report.stretchParams) }
                 ToolCard(title: "Stars", icon: "sparkles", open: $open, enabled: $studio.recipe.starsEnabled) { StarsTool(recipe: $studio.recipe) }
                 ToolCard(title: "Noise reduction", icon: "aqi.medium", open: $open, enabled: $studio.recipe.denoiseEnabled) { DenoiseTool(recipe: $studio.recipe) }
-                ToolCard(title: "Finish", icon: "slider.horizontal.3", open: $open) { FinishTool(recipe: $studio.recipe) }
+                ToolCard(title: "Finish", icon: "slider.horizontal.3", open: $open) { FinishTool(recipe: $studio.recipe, toneInfo: studio.report.toneMapParams) }
                 Button(role: .destructive) { studio.reset() } label: { Label("Reset all edits", systemImage: "arrow.counterclockwise") }
                     .buttonStyle(.borderless).padding(.top, 4)
                 Text("Edits are non-destructive and saved automatically. The master stays untouched.")

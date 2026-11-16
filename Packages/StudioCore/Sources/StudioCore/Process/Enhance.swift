@@ -100,9 +100,8 @@ public struct SharpenOptions: Codable, Hashable, Sendable {
     public var deconvStrength: Float = 0.7
     public var detail: Float = 0            // wavelet small-scale boost (nonlinear stage)
     public var structure: Float = 0         // medium-scale boost
-    public var hdr: Float = 0.4             // protect bright cores (local tone compression)
     public init() {}
-    enum CodingKeys: String, CodingKey { case deconvolution, iterations, psfFWHM, deconvStrength, detail, structure, hdr }
+    enum CodingKeys: String, CodingKey { case deconvolution, iterations, psfFWHM, deconvStrength, detail, structure }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         deconvolution = try c.decodeIfPresent(Bool.self, forKey: .deconvolution) ?? false
@@ -111,7 +110,6 @@ public struct SharpenOptions: Codable, Hashable, Sendable {
         deconvStrength = try c.decodeIfPresent(Float.self, forKey: .deconvStrength) ?? 0.7
         detail = try c.decodeIfPresent(Float.self, forKey: .detail) ?? 0
         structure = try c.decodeIfPresent(Float.self, forKey: .structure) ?? 0
-        hdr = try c.decodeIfPresent(Float.self, forKey: .hdr) ?? 0.4
     }
 }
 
@@ -153,34 +151,8 @@ public enum Sharpen {
 
     /// Boost small/medium wavelet layers of the luminance (nonlinear stage).
     public static func detail(_ img: Image, _ o: SharpenOptions) -> Image {
-        let base = o.hdr > 0 ? hdr(img, o.hdr) : img
-        if o.detail == 0 && o.structure == 0 { return base }
-        return waveletBoost(base, o)
-    }
-
-    /// Local tone compression: pull down large bright regions while keeping their small-scale detail.
-    public static func hdr(_ img: Image, _ amount: Float) -> Image {
-        let lum = img.luminance()
-        let sigma = Float(max(img.width, img.height)) / 70
-        let small = lum.downsampled(maxEdge: 400)
-        let k = Float(small.width) / Float(img.width)
-        let blurS = GPU.shared.gaussianBlur(small, sigma: max(1, sigma * k))
-        let blur = blurS.resizedBilinear(width: img.width, height: img.height)
-        var out = img
-        let n = img.planeSize
-        var touched = false
-        for i in 0..<n {
-            let b = blur.data[i]
-            if b < 0.45 { continue }
-            let t = min(1, (b - 0.45) / 0.5)
-            let m = t * t * (3 - 2 * t)
-            let l = lum.data[i]
-            let nl = max(0, l - amount * m * (b - 0.45) * 0.9)
-            let f = l > 1e-5 ? nl / l : 1
-            for c in 0..<img.channels { out.data[c * n + i] *= f }
-            touched = true
-        }
-        return touched ? out : img
+        if o.detail == 0 && o.structure == 0 { return img }
+        return waveletBoost(img, o)
     }
 
     static func waveletBoost(_ img: Image, _ o: SharpenOptions) -> Image {
@@ -200,6 +172,81 @@ public enum Sharpen {
             for c in 0..<img.channels { out.data[c * n + i] = min(1, out.data[c * n + i] * min(k, 3)) }
         }
         return out
+    }
+}
+
+// MARK: - Local tone mapping
+
+/// Local tone mapping: compresses brightness by a gain derived from the *neighbourhood* brightness, so a
+/// large bright mass (a galaxy core, a dense nebula) is pulled down while point sources and small detail —
+/// whose surroundings are much darker — are left alone. The gain is applied to every channel, so local colour
+/// contrast is preserved, and nothing is amplified, so no halos form. Runs on stretched data.
+public struct ToneMapOptions: Codable, Hashable, Sendable {
+    public var amount: Float = 0.35            // 0 = off
+    public var scale: Float = 0.2              // neighbourhood radius as a fraction of the short edge (0.02...0.6)
+    public var knee: Float = -1.0              // -1 = automatic: just above the sky, 18% of the way to the highlights
+    public var softness: Float = 1.0           // ramp shape above the knee (>1 gentler, <1 harder)
+    public init() {}
+}
+
+public enum ToneMap {
+    public static func run(_ img: Image, _ o: ToneMapOptions) -> (image: Image, report: String) {
+        guard o.amount > 0 else { return (img, "off") }
+        let lum = img.luminance()
+        let w = lum.width, h = lum.height, n = lum.planeSize
+        // Integral image gives the window mean in O(1) per pixel.
+        var ii = [Double](repeating: 0, count: (h + 1) * (w + 1))
+        for y in 0..<h {
+            var acc = 0.0
+            let d = (y + 1) * (w + 1), s = y * (w + 1)
+            for x in 0..<w { acc += Double(lum.data[y * w + x]); ii[d + x + 1] = acc + ii[s + x + 1] }
+        }
+        let r = max(1, Int(round(o.scale * Float(min(w, h)))))
+        var base = [Float](repeating: 0, count: n)
+        base.withUnsafeMutableBufferPointer { B in
+            lum.data.withUnsafeBufferPointer { S in
+                parallelRows(h) { y in
+                    let y0 = max(0, y - r), y1 = min(h - 1, y + r)
+                    for x in 0..<w {
+                        let x0 = max(0, x - r), x1 = min(w - 1, x + r)
+                        let sum = ii[(y1 + 1) * (w + 1) + (x1 + 1)] - ii[y0 * (w + 1) + (x1 + 1)]
+                            - ii[(y1 + 1) * (w + 1) + x0] + ii[y0 * (w + 1) + x0]
+                        B[y * w + x] = Float(sum / Double((y1 - y0 + 1) * (x1 - x0 + 1)))
+                    }
+                }
+            }
+        }
+        let sample = Stats.sample(lum)
+        // Reference levels: a low percentile as the sky (so a large bright mass cannot become the
+        // "background") and a high one as the white reference.
+        let sky = Stats.percentile(sample, 0.15)
+        let hi = max(sky + 1e-4, Stats.percentile(sample, 0.985))
+        let knee = o.knee >= 0 ? min(o.knee, hi - 1e-4) : sky + 0.18 * (hi - sky)
+        let span = max(1e-4, hi - knee)
+        var out = img
+        let chans = img.channels
+        var touchedTotal = 0, strongest: Float = 1
+        let lock = NSLock()
+        out.data.withUnsafeMutableBufferPointer { O in
+            base.withUnsafeBufferPointer { B in
+                parallelRows(h) { y in
+                    var touched = 0, minGain: Float = 1
+                    for i in (y * w)..<((y + 1) * w) {
+                        let b = B[i]
+                        if b <= knee { continue }
+                        let t = min(1, max(0, (b - knee) / span))
+                        let m = pow(t, o.softness)
+                        let g = max(0.05, 1 - o.amount * m)
+                        for c in 0..<chans { O[c * n + i] *= g }
+                        touched += 1; minGain = min(minGain, g)
+                    }
+                    lock.lock(); touchedTotal += touched; strongest = min(strongest, minGain); lock.unlock()
+                }
+            }
+        }
+        if touchedTotal == 0 { return (img, "nothing above the knee") }
+        return (out, String(format: "knee %.2f · window %d px · %d%% reduced (strongest gain %.2f)",
+                            knee, r, 100 * touchedTotal / n, strongest))
     }
 }
 

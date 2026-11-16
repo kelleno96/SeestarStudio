@@ -10,7 +10,9 @@ public enum StretchMode: String, Codable, CaseIterable, Sendable, Identifiable {
 public struct StretchOptions: Codable, Hashable, Sendable {
     public var mode: StretchMode = .auto
     public var targetBackground: Float = 0.15
-    public var linked = false
+    // Unlinked stretch normalises each channel to its own background median, which erases the colour
+    // calibration, so colour images default to linked.
+    public var linked = true
     // GHS
     public var ghsD: Float = 3.5
     public var ghsB: Float = 6
@@ -46,11 +48,13 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var denoiseEnabled = true
     public var denoise = DenoiseOptions()
 
+    public var toneMap = ToneMapOptions()
+
     public var tone = ToneOptions()
 
     public init() {}
 
-    enum Stage: Int, CaseIterable { case geometry, background, color, deconv, stretch, stars, denoise, detail, tone }
+    enum Stage: Int, CaseIterable { case geometry, background, color, deconv, stretch, stars, denoise, tonemap, detail, tone }
 
     /// Hash of the recipe up to and including a stage (for caching).
     func key(through s: Stage) -> Int {
@@ -62,7 +66,8 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         if s.rawValue >= Stage.stretch.rawValue { h.combine(stretch) }
         if s.rawValue >= Stage.stars.rawValue { h.combine(starsEnabled); if starsEnabled { h.combine(stars) } }
         if s.rawValue >= Stage.denoise.rawValue { h.combine(denoiseEnabled); if denoiseEnabled { h.combine(denoise) } }
-        if s.rawValue >= Stage.detail.rawValue { h.combine(sharpen.detail); h.combine(sharpen.structure); h.combine(sharpen.hdr) }
+        if s.rawValue >= Stage.tonemap.rawValue { h.combine(toneMap) }
+        if s.rawValue >= Stage.detail.rawValue { h.combine(sharpen.detail); h.combine(sharpen.structure) }
         if s.rawValue >= Stage.tone.rawValue { h.combine(tone) }
         return h.finalize()
     }
@@ -73,6 +78,7 @@ public struct ProcessInfoReport: Sendable {
     public var colorFactors: [Float]?
     public var backgroundSamples: [BackgroundSample] = []
     public var stretchParams: String?
+    public var toneMapParams: String?
     public init() {}
 }
 
@@ -153,7 +159,12 @@ public final class StudioPipeline: @unchecked Sendable {
             return StarTools.recombine(starless: layers.0, stars: layers.1, intensity: intensity, reduction: r.stars.reduction)
         }
         let dn = cached(.denoise) { r.denoiseEnabled ? Denoise.run(stars, r.denoise) : stars }
-        let dt = cached(.detail) { Sharpen.detail(dn, r.sharpen) }
+        let tm = cached(.tonemap) {
+            let (img, rep) = ToneMap.run(dn, r.toneMap)
+            report.toneMapParams = rep
+            return img
+        }
+        let dt = cached(.detail) { Sharpen.detail(tm, r.sharpen) }
         let tn = cached(.tone) { Tone.apply(dt, r.tone) }
         return orient(tn, r)
     }
