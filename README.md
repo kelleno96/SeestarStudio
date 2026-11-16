@@ -26,7 +26,8 @@ Requirements: Xcode 16+ (tested on Xcode 27 beta), `xcodegen` (`brew install xco
 4. **Activity** shows the stack building live, then *Open in Studio*.
 5. **Studio**: non-destructive editing — gradient removal, photometric colour calibration,
    deconvolution, stretch (auto / GHS / arcsinh), star reduction/removal, noise reduction,
-   curves, HDR core protection, before/after compare, object annotations, export to TIFF/PNG/JPEG/FITS.
+   curves, local tone mapping (highlights compressed by neighbourhood brightness, so galaxy cores
+   don't blow out while stars stay), before/after compare, object annotations, export to TIFF/PNG/JPEG/FITS.
 6. **Sky atlas**: every image you've made, placed on the sky.
 
 Mosaic sessions (`*_mosaic_sub`) build mosaics automatically: panels are stacked, plate-solved,
@@ -43,9 +44,9 @@ reprojected onto one canvas, background-matched and blended.
 | Normalisation | Background offset + photometric scale from matched star fluxes, noise-based weights |
 | Integration | Winsorized sigma clipping (auto-selects by frame count), streamed from a Float16 disk cache in row bands — hundreds of frames, little RAM; rejection map saved |
 | Drizzle | 2× Bayer drizzle with outlier rejection against the regular stack |
-| Plate solving | Hinted solver against Tycho-2 (2.5 M stars), TAN + SIP fit, ~0.1 s |
-| Colour | Photometric: fits star colour vs catalogue B−V, white = G2V; background neutralisation |
-| Processing | Polynomial background model with nebula-aware sample rejection, Richardson–Lucy deconvolution, starlet wavelet denoise (luma/chroma), star separation with harmonic inpainting, GHS |
+| Plate solving | Hinted solver against Tycho-2 (2.5 M stars), pattern match restricted to catalogue stars inside the frame, scale recovered from the pattern when the header's focal length is off, TAN + SIP fit, ~0.1 s |
+| Colour | Photometric: fits star colour vs catalogue B−V, white = G2V; background neutralisation. Applied under a linked stretch — an unlinked per-channel stretch re-normalises each channel to its own sky level and cancels it, so Auto stretch defaults to linked. The report says which fallback actually ran: no solution, or solved but too few usable catalogue stars (Tycho-2 is complete to V≈11) |
+| Processing | Polynomial background model with nebula-aware sample rejection, Richardson–Lucy deconvolution, starlet wavelet denoise (luma/chroma), star separation with harmonic inpainting, local tone mapping (window-mean gain above an adaptive knee, small-scale detail untouched), GHS |
 
 Engine code lives in `Packages/StudioCore` (pure Swift + Metal, no dependencies) with tests:
 `cd Packages/StudioCore && swift test`. `swift run -c release studio-cli stack <subs> <darks> out.fits` stacks from the command line.

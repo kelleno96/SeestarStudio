@@ -68,7 +68,7 @@ public enum PlateSolver {
         }
         for (dx, dy) in offsets {
             let center = WCS.deproject(dx, dy, center: hint)
-            if let sol = try? attempt(stars: stars, imgPts: imgPts, center: center, scale: scale, fovDeg: fovDeg,
+            if let sol = try? attempt(stars: stars, imgPts: imgPts, center: center, scale: scale,
                                       width: image.width, height: image.height, cx: cx, cy: cy) {
                 return sol
             }
@@ -76,20 +76,27 @@ public enum PlateSolver {
         throw PlateSolveError.noMatch
     }
 
-    static func attempt(stars: [Star], imgPts: [(Double, Double)], center: SkyCoord, scale: Double, fovDeg: Double,
+    static func attempt(stars: [Star], imgPts: [(Double, Double)], center: SkyCoord, scale: Double,
                         width: Int, height: Int, cx: Double, cy: Double) throws -> PlateSolution {
-        let radius = fovDeg * 0.75
-        let cat = Catalogs.shared.stars(near: center, radius: radius, maxMagnitude: 12.5, limit: 400)
+        // Query the circle covering the whole frame, then keep only stars inside it: catalogue stars
+        // outside the field have no image counterpart and swamp the pattern vote.
+        let radius = hypot(Double(width), Double(height)) * scale / 3600
+        let cat = Catalogs.shared.stars(near: center, radius: radius, maxMagnitude: 12.5, limit: 1500)
         guard cat.count >= 8 else { throw PlateSolveError.noMatch }
         // Catalogue stars on the tangent plane, in pixel units (x east-left convention irrelevant: matcher allows flips).
         let catPts = cat.compactMap { s -> (Double, Double)? in
             guard let (xi, eta) = WCS.project(SkyCoord(ra: s.ra, dec: s.dec), center: center) else { return nil }
-            return (xi * 3600 / scale, eta * 3600 / scale)
+            let x = xi * 3600 / scale, y = eta * 3600 / scale
+            guard abs(x) < Double(width) / 2, abs(y) < Double(height) / 2 else { return nil }
+            return (x, y)
         }
+        guard catPts.count >= 8 else { throw PlateSolveError.noMatch }
         // Image stars relative to the image centre.
         let rel = imgPts.map { ($0.0 - cx, $0.1 - cy) }
+        // The assumed scale can be off by the framing zoom when the header doesn't record it; the
+        // triangle fractions are scale-invariant, so this range only rejects implausible fits.
         guard let m = StarMatcher.match(from: rel, to: catPts, maxStars: 70, tolerance: 0.008,
-                                        inlierRadius: 3.0, scaleRange: 0.85...1.18),
+                                        inlierRadius: 3.0, scaleRange: 0.7...1.4),
               m.inliers >= 8 else { throw PlateSolveError.noMatch }
 
         // Build the WCS: pixel → standard coords (deg) is affine: xi = (a·u + b·v + c)·scale/3600.

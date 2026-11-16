@@ -124,8 +124,21 @@ public enum ColorCalibration {
             }
             if rs.count >= 10 {
                 factors = [1 / Stats.median(rs), 1, 1 / Stats.median(bs)]
-                method = mode == .photometric ? "No plate solution — used average star colour (\(rs.count) stars)" : "Average star colour (\(rs.count) stars)"
-            } else { method = "Not enough stars — background neutralized only" }
+                if mode == .photometric && solution != nil {
+                    // A real solution, just too few catalogue stars in the usable magnitude/colour range.
+                    method = String(format: "Plate solved (%d matches), %d usable catalogue stars (Tycho-2 is complete to V≈11) — average star colour (%d stars)",
+                                    solution!.pairs.count, points.count, rs.count)
+                } else if mode == .photometric {
+                    method = "No plate solution — used average star colour (\(rs.count) stars)"
+                } else {
+                    method = "Average star colour (\(rs.count) stars)"
+                }
+            } else {
+                method = mode == .photometric && solution != nil
+                    ? String(format: "Plate solved (%d matches), %d usable catalogue stars, %d measurable stars — background neutralized only",
+                             solution!.pairs.count, points.count, rs.count)
+                    : "Not enough stars — background neutralized only"
+            }
         }
         // Normalise so the smallest factor is 1, and apply around the background level (data is linear float).
         let mn = factors.min() ?? 1

@@ -138,4 +138,29 @@ final class EngineTests: XCTestCase {
         XCTAssertLessThan(sol.center.separation(w.pixelToSky(400, 300)) * 3600, 3)
         XCTAssertEqual(sol.pixelScale, 2.3, accuracy: 0.02)
     }
+
+    /// A frame whose area is much smaller than the catalogue query circle, with the header's implied
+    /// scale off by the framing zoom: out-of-frame catalogue stars have no image counterpart and used to
+    /// swamp the pattern vote, and the assumed scale was trusted too tightly.
+    func testSolverMatchesSmallFrameWhenAssumedScaleIsOffByZoom() throws {
+        try XCTSkipUnless(Catalogs.shared.hasStarCatalog)
+        let center = SkyCoord(ra: 303.0232, dec: 38.3547)          // catalog-dense area
+        let trueScale = 1.8 / 3600                                 // header below implies 2.30
+        let iw = 1200, ih = 900
+        let wcs = WCS(crval: center, crpix1: Double(iw) / 2 + 0.5, crpix2: Double(ih) / 2 + 0.5,
+                      cd: [-trueScale, 0, 0, trueScale])
+        let cat = Catalogs.shared.stars(near: center, radius: hypot(Double(iw), Double(ih)) * 2.3006 / 3600, maxMagnitude: 12.5, limit: 1500)
+        let stars = cat.compactMap { s -> (Double, Double, Double)? in
+            guard let (x, y) = wcs.skyToPixel(SkyCoord(ra: s.ra, dec: s.dec)), x > 10, y > 10, x < Double(iw) - 10, y < Double(ih) - 10 else { return nil }
+            return (x, y, min(0.8, 0.03 * pow(2.512, 11.5 - s.vt)))
+        }
+        try XCTSkipIf(stars.count < 20, "not enough in-frame stars for pattern matching")
+        let img = starField(width: iw, height: ih, stars: stars, seed: 7)
+        var h = FITSHeader(); h.set("RA", center.ra); h.set("DEC", center.dec); h.set("FOCALLEN", 260.0); h.set("XPIXSZ", 2.9)
+        let sol = try PlateSolver.solve(img, hint: h)
+        XCTAssertLessThan(sol.center.separation(center) * 3600, 5, "centre should match the synthetic field")
+        // The scale is recovered from the pattern, not taken from the header.
+        XCTAssertEqual(sol.pixelScale, 1.8, accuracy: 0.15, "solver should report the true scale")
+        XCTAssertGreaterThanOrEqual(sol.pairs.count, 20)
+    }
 }
