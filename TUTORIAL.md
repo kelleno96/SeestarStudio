@@ -1,0 +1,152 @@
+# Seestar Studio — a walk-through
+
+A guided tour from a boxed Seestar to a processed image, then on to running the whole thing
+unattended. Parts 1–4 need no telescope connection at all — they work on captures copied from the
+Seestar's storage — so you can do all of it with sample data.
+
+---
+
+## Part 1 — First capture, in and stacked
+
+1. **Get frames onto the Mac.** Either connect the Seestar over USB (it mounts like a disk) or copy
+   its captures across manually. Seestar Studio watches the mount: when new sessions appear, an import
+   sheet offers them. Tick the sessions you want — they're copied into
+   `~/Pictures/SeestarStudio Library`, along with any master darks the Seestar made.
+   *Tip: turn on "Save every frame" in the Seestar app first — raw subs are what get stacked.*
+2. **Targets** (sidebar) lists everything you've shot, with total integration time per target across
+   nights.
+3. Open a target, tick the nights you want, choose a quality preset, press **Stack**:
+   - *Balanced* — the default; sigma-clipped integration with auto-rejection of blurry/cloudy/trailed subs.
+   - *Maximum detail* — 2× Bayer drizzle; slower, finer stars, needs more frames to shine.
+   - *Keep every frame* — no rejection; for when you trust the night completely.
+4. **Activity** shows the stack being built; when it finishes, **Open in Studio**.
+
+Not sure which subs survived and why? Open the session's **Frames** tab: every frame gets FWHM,
+star count, sky level and eccentricity charts, and bad ones can be excluded by hand and re-stacked.
+
+## Part 2 — Studio: from stack to picture
+
+Everything here is non-destructive — the stack underneath never changes, and you can export the
+original at any time.
+
+A reasonable order of operations:
+
+1. **Gradient removal** first, while the background is still the dominant problem (light pollution,
+   moon glow).
+2. **Colour calibration** — photometric: fits your stars' colours against the Tycho-2 catalogue and
+   sets white to G2V. It runs *under a linked stretch* by design; leave Auto stretch linked or the
+   calibration gets normalised away. The report tells you which fallback ran if the star field was
+   too sparse.
+3. **Stretch** — Auto, GHS, or arcsinh. This is where the image "appears"; take your time here.
+4. **Detail**: deconvolution (stars first, then lightly), noise reduction (luma/chroma separately),
+   star reduction or removal if stars are stealing attention.
+5. **Local tone mapping** protects bright cores — galaxy centres compress with their neighbourhood
+   while stars stay put — and **curves** for the final look.
+6. **Before/after** compare, object annotations for sharing, then export: TIFF (keep), PNG/JPEG
+   (share), FITS (take elsewhere).
+
+Mosaics (`*_mosaic_sub` sessions) stack the same way: panels are stacked, plate-solved, reprojected
+onto one canvas, background-matched and blended automatically.
+
+## Part 3 — Knowing what you have
+
+- **Sky atlas** places every image you've made on the sky.
+- **Sky survey** is a zoomable DSS colour atlas of the whole sky. Objects are coloured by what they
+  mean to you: already imaged, on tonight's plan, or in clear sky from your yard tonight. Click any
+  object for size vs. the Seestar's field of view, magnitude, and an **Add to plan** button.
+  Tiles are cached locally after first view, so it keeps working offline.
+
+## Part 4 — Live control (telescope connected)
+
+For this and everything after, put the Seestar in **"Seestar Alpaca" mode** on the same Wi-Fi as the
+Mac. If macOS blocks the connection: System Settings → Privacy & Security → Local Network → allow
+Seestar Studio.
+
+**Live control** shows mount status, and gives you explicit controls for the arm (open/close),
+tracking, filter, dew heater, Go-to (slew + plate-solve centring), and single test frames from
+either camera. **Stop** halts everything, wherever it is.
+
+## Part 5 — Map your sky (the horizon sweep)
+
+*Sky map & plan* → **Map my sky**. The scope sweeps the whole sky with its wide-angle camera
+(≈27 frames, 10–15 minutes) and classifies every frame: bright, even sky versus trees, roof and
+poles in silhouette. **Do it at twilight** — that's when the sky is bright and everything else is a
+black shape, which is exactly what the classifier wants.
+
+What comes back is an all-sky chart: blue = clear, red = blocked, grey = not surveyed.
+
+- It updates live as the sweep progresses.
+- Anything wrong (a branch it called sky, a wire it swallowed) can be fixed with **Paint clear /
+  Paint blocked** — drag on the chart. Hand-painted cells survive re-mapping.
+- Re-map whenever the surroundings change (a new fence, a tree cut down) — your hand edits stay.
+
+## Part 6 — Plan the night (obstruction-aware)
+
+On the same page, **Tonight's targets**: type any catalogue name ("M 31", "NGC 7000") or pick from
+what's already in your library, and set how much integration time you'd like per target.
+
+The plan fills dusk-to-dawn with imaging blocks, but only while each target is:
+
+- above 15° altitude, and
+- in surveyed clear sky (the horizon map is consulted per target, per 5-minute step).
+
+Read the chart:
+
+- Each target's path across the night is drawn; green segments are clear sky, red means "up but
+  behind something".
+- Drag the time slider (or press play) to scrub through the night.
+- Click a target to select it: its scheduled blocks, clear windows, peak altitude and current Moon
+  separation appear below the chart.
+- The timeline underneath shows every target's row — scheduled blocks, and clear vs blocked stretches.
+
+Note: the Moon is drawn on the chart and its distance is shown, but tonight's plan does not yet
+avoid it. For visual targets near a bright Moon, nudge the target list yourself.
+
+## Part 7 — Run it unattended
+
+Still on *Sky map & plan*, the **Run the plan** card:
+
+1. Set sub length and gain (gain 200 matches the Seestar's own darks — see below).
+2. Pick the filter mode: leave as is, IR-cut, LP, or **LP, then IR-cut** (LP for the first hours for
+   hydrogen targets, then IR-cut — set how many hours).
+3. **Take darks automatically** is on by default: when the sensor temperature leaves the range your
+   dark library covers (at that gain), the run shoots a master dark through the built-in dark filter
+   — the arm doesn't move for it.
+4. **Start tonight's plan** — or press **5-minute test** first to prove the whole chain on whatever
+   is clear right now.
+
+While it runs you get: what it's doing, frames saved per target, distance from centre of the last
+frame, and a **live quick-look stack** per target (click to enlarge).
+
+At the end — or on **Stop & close arm**, or if anything fails — the run folds the arm and *keeps
+retrying (reconnecting if needed) until the scope confirms it's closed*. Keep the Mac awake and on
+the same Wi-Fi; the app holds off system sleep for the duration.
+
+Frames land in the library under each target exactly like an import, so they stack with everything
+else the next day.
+
+---
+
+## Tips & troubleshooting
+
+- **Clouds mid-run don't stop it.** A failed centre or a blank frame is logged and skipped; the plan
+  re-checks on later frames.
+- **"Frame came back blank"** usually means the camera hadn't finished streaming the previous read;
+  it resolves itself.
+- **Lost contact** is reported after a few failed polls; the run stops, but the arm-close still runs.
+- **Stacking rejected everything?** Check the Frames tab — the rejection reasons (blurry, few stars,
+  elongated, bright sky) tell you which night behaviour did it.
+- The horizon map and plan live in the library (`horizon.json`), so switching libraries keeps them
+  separate per site.
+
+## Going further: the CLI
+
+Everything in `Packages/StudioCore` runs head-less:
+
+```bash
+cd Packages/StudioCore
+swift run -c release studio-cli stack <subs-dir> <darks-dir> out.fits   # stack
+swift run -c release studio-cli live status                             # talk to a connected scope
+swift run -c release studio-cli horizon map.json *.fits                 # build a horizon map from saved sweep frames
+swift test                                                              # the test suite
+```

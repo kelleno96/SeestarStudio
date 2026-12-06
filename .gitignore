@@ -6,3 +6,5 @@ DerivedData/
 xcuserdata/
 TestData/
 Tools/.cache/
+Tools/.catalog.log
+build.noindex/

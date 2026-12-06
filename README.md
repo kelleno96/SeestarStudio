@@ -1,7 +1,9 @@
 # Seestar Studio
 
 A native macOS app for stacking and processing **Seestar S50 / S50 Pro** captures.
-It is file-based: it reads what the telescope saved and never sends commands to the scope.
+The core workflow is file-based: it reads what the telescope saved. An optional **Live mode**
+also drives the scope over ASCOM Alpaca on your local network — horizon mapping, obstruction-aware
+night planning and unattended runs — but nothing in the file-based workflow talks to the telescope.
 
 ![icon](SeestarStudio/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png)
 
@@ -29,6 +31,8 @@ Requirements: Xcode 16+ (tested on Xcode 27 beta), `xcodegen` (`brew install xco
    curves, local tone mapping (highlights compressed by neighbourhood brightness, so galaxy cores
    don't blow out while stars stay), before/after compare, object annotations, export to TIFF/PNG/JPEG/FITS.
 6. **Sky atlas**: every image you've made, placed on the sky.
+7. **Sky survey**: a zoomable DSS colour atlas of the whole sky, marking what you've imaged,
+   what's on tonight's plan, and what's in clear sky from your yard tonight.
 
 Mosaic sessions (`*_mosaic_sub`) build mosaics automatically: panels are stacked, plate-solved,
 reprojected onto one canvas, background-matched and blended.
@@ -48,11 +52,40 @@ reprojected onto one canvas, background-matched and blended.
 | Colour | Photometric: fits star colour vs catalogue B−V, white = G2V; background neutralisation. Applied under a linked stretch — an unlinked per-channel stretch re-normalises each channel to its own sky level and cancels it, so Auto stretch defaults to linked. The report says which fallback actually ran: no solution, or solved but too few usable catalogue stars (Tycho-2 is complete to V≈11) |
 | Processing | Polynomial background model with nebula-aware sample rejection, Richardson–Lucy deconvolution, starlet wavelet denoise (luma/chroma), star separation with harmonic inpainting, local tone mapping (window-mean gain above an adaptive knee, small-scale detail untouched), GHS |
 
+## Live mode (optional)
+
+Put the Seestar in "Seestar Alpaca" mode on the same Wi-Fi as the Mac and connect from **Live control**.
+This is the one part of the app that moves the hardware; every motion command is explicit.
+
+- **Horizon map** — *Sky map & plan* sweeps the whole sky with the wide-angle camera (≈27 frames,
+  10–15 min, best at twilight) and classifies each frame into clear sky vs trees/roof/pole, building an
+  alt/az grid of clear-sky fractions for your exact spot. Anything the classifier gets wrong can be
+  painted by hand; hand edits survive re-mapping. The map is also exportable as the classic per-degree
+  horizon profile, and frames can be reduced offline with `studio-cli horizon`.
+- **Night plan** — schedules tonight's targets into blocks that only image them while they're above
+  15° *and* in surveyed clear sky, greedy "use each window before you lose it" scheduling.
+  Play the night on the all-sky chart to see it unfold; the Moon is drawn but not yet scheduled around.
+- **Unattended run** — starts the plan and runs it: auto-centring by plate solve (the Seestar's
+  pointing can be degrees off), per-target live quick-look stacks, filter switching (IR-cut / LP / LP→IR),
+  master darks taken automatically when the sensor leaves the temperature range of your dark library,
+  drift re-centring, and an arm-fold at the end that retries (and reconnects) until the scope confirms
+  it's closed. A 5-minute test run exercises the whole chain.
+- **Frames land in the library** exactly like an import, so tonight's run stacks with everything else.
+
+CLI equivalents: `studio-cli live status|expose|darks` talks to a connected scope; `studio-cli livestack`
+builds a quick-look stack from saved frames.
+
 Engine code lives in `Packages/StudioCore` (pure Swift + Metal, no dependencies) with tests:
 `cd Packages/StudioCore && swift test`. `swift run -c release studio-cli stack <subs> <darks> out.fits` stacks from the command line.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Bundled catalogue data stays under its own licenses
+(OpenNGC is CC BY-SA 4.0; details at the bottom of LICENSE).
 
 ## Credits
 
 Tycho-2 catalogue (Høg et al. 2000, via CDS/VizieR) · OpenNGC by Mattia Verga (CC BY-SA 4.0) ·
-constellation lines & star names from d3-celestial by Olaf Frohn (BSD-3). Catalogues are rebuilt
-with `Tools/build_catalogs.py`.
+constellation lines & star names from d3-celestial by Olaf Frohn (BSD-3) · Sky survey tiles: DSS colour
+survey via the ESA Sky tile service (skies.esac.esa.int), cached locally · Sky viewer built on
+aladin.js. Catalogues are rebuilt with `Tools/build_catalogs.py`.
