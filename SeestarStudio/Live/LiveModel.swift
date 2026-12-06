@@ -144,8 +144,8 @@ final class LiveModel {
 
     // MARK: Motion (each of these moves the arm)
 
-    func openArm() { run("Opening arm (to 60° south)", done: "Arm open") { try await $0.openArm(); try await Self.waitWhileSlewing($0) } }
-    func closeArm() { run("Closing arm", done: "Close command finished") { try await $0.closeArm(); try await Self.waitWhileSlewing($0) } }
+    func openArm() { run("Opening arm (to 60° south)", done: "Arm open") { try await $0.openArm(); try await $0.waitWhileSlewing() } }
+    func closeArm() { run("Closing arm", done: "Close command finished") { try await $0.closeArm(); try await $0.waitWhileSlewing() } }
 
     func stop() {
         exposeTask?.cancel()
@@ -164,9 +164,9 @@ final class LiveModel {
     func goTo(_ c: SkyCoord, name: String) {
         run("Slewing to \(name)", done: "Arrived at \(name)") { rig in
             try await rig.slew(to: c)
-            try await Self.waitWhileSlewing(rig)
+            try await rig.waitWhileSlewing()
             try await rig.ensureTracking()
-            let r = try await Centering.center(rig: rig, on: c, waitForSlew: { try await Self.waitWhileSlewing($0) },
+            let r = try await Centering.center(rig: rig, on: c, waitForSlew: { try await $0.waitWhileSlewing() },
                                                log: { msg in Task { @MainActor in self.note(msg) } })
             self.note(String(format: r.centred ? "Centred to %.2f°" : "Couldn't centre (%.2f° off)", r.offsetDegrees), error: !r.centred)
         }
@@ -174,15 +174,6 @@ final class LiveModel {
 
     func setFilter(_ i: Int) { run("Switching to \(filterNames.indices.contains(i) ? filterNames[i] : "filter \(i)")") { try await $0.setFilter(i) } }
     func setDewHeater(_ on: Bool) { run(on ? "Dew heater on" : "Dew heater off") { try await $0.setDewHeater(on) } }
-
-    static func waitWhileSlewing(_ rig: SeestarRig, limit: TimeInterval = 240) async throws {
-        let start = Date()
-        try await Task.sleep(for: .seconds(1))
-        while try await rig.client.bool("telescope/0", "slewing") {
-            if Date().timeIntervalSince(start) > limit { throw AlpacaError.badResponse("still moving after \(Int(limit)) s") }
-            try await Task.sleep(for: .milliseconds(500))
-        }
-    }
 
     // MARK: Horizon survey (moves the arm all around the sky)
 

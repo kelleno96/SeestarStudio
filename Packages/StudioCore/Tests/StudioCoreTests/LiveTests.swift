@@ -93,6 +93,18 @@ final class HorizonTests: XCTestCase {
         XCTAssertFalse(HorizonSurvey.skyMask(tree, floor: floor).contains(true))
     }
 
+    /// Once the sweep outlives the ±5-minute window, the reference brightens to the whole sweep —
+    /// a tree frame 20 minutes in must still see the sky frames from the start of the sweep.
+    func testSkyFloorFallsBackToWholeSweep() {
+        let t = Date()
+        let open = frame(skyRows: 1200, skyLevel: 0.7, lamp: false, exposure: 0.01, time: t)
+        var tree = frame(skyRows: 0, skyLevel: 0, lamp: false, exposure: 0.12, time: t.addingTimeInterval(1200))
+        for i in stride(from: 0, to: tree.lum.count, by: 3) { tree.lum[i] = 0.45 }
+        tree.p97 = 0.45
+        let floor = HorizonSurvey.skyFloor(for: tree, among: [open, tree])
+        XCTAssertGreaterThan(floor, 0.9)
+    }
+
     func testMapQueries() {
         var m = HorizonMap()
         for alt in stride(from: 0.25, to: 90, by: 0.5) {
@@ -144,6 +156,60 @@ final class PlannerTests: XCTestCase {
         let open = NightPlanner.plan(targets: [m42], site: site, horizon: nil, now: now)
         XCTAssertLessThan(open.blocks.first!.start, plan.blocks.first!.start)
         XCTAssertLessThan(plan.end.timeIntervalSince(plan.start), 14 * 3600)
+    }
+}
+
+final class MoonPlanTests: XCTestCase {
+    /// A target sitting on a full moon must not be scheduled while moon avoidance is on, and must be
+    /// when it's off. Uses the same full-moon instant the phase test pins down.
+    func testAvoidMoonBlocksTargetOnTheMoon() {
+        let site = Site(latitude: 37.3414, longitude: -121.6429)
+        let full = ISO8601DateFormatter().date(from: "2026-10-26T04:12:00Z")!
+        XCTAssertGreaterThan(Astro.moonIllumination(full), 0.9)
+        let moonUp = Astro.altAz(Astro.moon(full), site: site, date: full)
+        XCTAssertGreaterThan(moonUp.alt, 15, "test premise: the full moon must be well up at this site & time")
+        let onMoon = PlanTarget(name: "OnTheMoon", coord: Astro.moon(full), wantedMinutes: 600)
+        var o = NightPlanner.Options()
+        o.avoidMoon = true; o.step = 60; o.minBlockMinutes = 1; o.endAt = full.addingTimeInterval(3600)
+        let blocked = NightPlanner.plan(targets: [onMoon], site: site, horizon: nil, now: full, options: o)
+        XCTAssertTrue(blocked.blocks.isEmpty, "a target on a 90 %+ lit moon within 30° must not be scheduled")
+        o.avoidMoon = false
+        let open = NightPlanner.plan(targets: [onMoon], site: site, horizon: nil, now: full, options: o)
+        XCTAssertFalse(open.blocks.isEmpty)
+    }
+
+    /// Far from the moon, avoidance must not change anything.
+    func testAvoidMoonIgnoresDistantTargets() {
+        let site = Site(latitude: 37.3414, longitude: -121.6429)
+        let full = ISO8601DateFormatter().date(from: "2026-10-26T04:12:00Z")!
+        let m31 = PlanTarget(name: "M 31", coord: SkyCoord(ra: 10.68, dec: 41.27), wantedMinutes: 60)
+        var o = NightPlanner.Options()
+        o.avoidMoon = true; o.step = 300
+        let a = NightPlanner.plan(targets: [m31], site: site, horizon: nil, now: full, options: o)
+        o.avoidMoon = false
+        let b = NightPlanner.plan(targets: [m31], site: site, horizon: nil, now: full, options: o)
+        XCTAssertEqual(a.blocks.map(\.minutes), b.blocks.map(\.minutes))
+    }
+}
+
+final class SettleTests: XCTestCase {
+    /// After switching targets the first `settleMinutes` are slew + plate-solve, not integration: a target
+    /// that wants 1 minute gets a 1 + 3 minute block when settle is 3 minutes.
+    func testSettleTimeIsAccountedFor() {
+        let site = Site(latitude: 37.3414, longitude: -121.6429)
+        let now = ISO8601DateFormatter().date(from: "2026-11-12T03:30:00Z")!
+        var o = NightPlanner.Options()
+        o.step = 60; o.minBlockMinutes = 1; o.settleMinutes = 3; o.endAt = now.addingTimeInterval(3600)
+        let a = PlanTarget(name: "A", coord: SkyCoord(ra: 10.68, dec: 41.27), wantedMinutes: 1)
+        let b = PlanTarget(name: "B", coord: SkyCoord(ra: 2.5, dec: 30.0), wantedMinutes: 1)
+        let p = NightPlanner.plan(targets: [a, b], site: site, horizon: nil, now: now, options: o)
+        XCTAssertEqual(p.blocks.count, 2)
+        for blk in p.blocks { XCTAssertEqual(blk.minutes, 4, accuracy: 0.01) }
+        // Without settle the same runs are 1 minute each.
+        o.settleMinutes = 0
+        let q = NightPlanner.plan(targets: [a, b], site: site, horizon: nil, now: now, options: o)
+        XCTAssertEqual(q.blocks.count, 2)
+        for blk in q.blocks { XCTAssertEqual(blk.minutes, 1, accuracy: 0.01) }
     }
 }
 

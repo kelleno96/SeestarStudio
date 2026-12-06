@@ -168,7 +168,7 @@ final class PlanRunner {
         do {
             // The LP filter passes far less light, so give the plate solver a longer look.
             let r = try await Centering.center(rig: rig, on: coord, exposure: filterName == "LP" ? 10 : 4, gain: settings.gain,
-                                               waitForSlew: { try await LiveModel.waitWhileSlewing($0) },
+                                               waitForSlew: { try await $0.waitWhileSlewing() },
                                                log: { msg in Task { @MainActor in live.note(msg) } })
             lastOffset = r.offsetDegrees
             live.note(r.centred ? String(format: "%@ centred to %.2f°", name, r.offsetDegrees)
@@ -199,7 +199,7 @@ final class PlanRunner {
                 activity = "Slewing to \(block.target)"
                 live.note("Slewing to \(block.target)")
                 try await rig.slew(to: coord)
-                try await LiveModel.waitWhileSlewing(rig)
+                try await rig.waitWhileSlewing()
                 try await rig.ensureTracking()
                 try await Task.sleep(for: .seconds(3))      // let the mount settle before the first sub
                 try await centre(rig, on: coord, name: block.target)
@@ -332,7 +332,7 @@ final class PlanRunner {
             do {
                 _ = try? await rig.client.put("camera/0", "abortexposure", timeout: 5)
                 try await rig.closeArm()
-                try await LiveModel.waitWhileSlewing(rig, limit: 180)
+                try await rig.waitWhileSlewing(limit: 180)
                 // Park returns before the fold is fully done on some firmware; give it a moment, then verify.
                 for _ in 0..<20 {
                     let s = await rig.status()

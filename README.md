@@ -60,11 +60,13 @@ This is the one part of the app that moves the hardware; every motion command is
 - **Horizon map** — *Sky map & plan* sweeps the whole sky with the wide-angle camera (≈27 frames,
   10–15 min, best at twilight) and classifies each frame into clear sky vs trees/roof/pole, building an
   alt/az grid of clear-sky fractions for your exact spot. Anything the classifier gets wrong can be
-  painted by hand; hand edits survive re-mapping. The map is also exportable as the classic per-degree
-  horizon profile, and frames can be reduced offline with `studio-cli horizon`.
+  painted by hand; hand edits survive re-mapping. A pre-flight probe refuses to start the sweep in
+  daylight. The map is also exportable as the classic per-degree horizon profile, and frames can be
+  reduced offline with `studio-cli horizon`.
 - **Night plan** — schedules tonight's targets into blocks that only image them while they're above
-  15° *and* in surveyed clear sky, greedy "use each window before you lose it" scheduling.
-  Play the night on the all-sky chart to see it unfold; the Moon is drawn but not yet scheduled around.
+  15° *and* in surveyed clear sky, greedy "use each window before you lose it" scheduling, with
+  slew + centring time accounted for and an optional "keep clear of the Moon" gate.
+  Play the night on the all-sky chart to see it unfold.
 - **Unattended run** — starts the plan and runs it: auto-centring by plate solve (the Seestar's
   pointing can be degrees off), per-target live quick-look stacks, filter switching (IR-cut / LP / LP→IR),
   master darks taken automatically when the sensor leaves the temperature range of your dark library,

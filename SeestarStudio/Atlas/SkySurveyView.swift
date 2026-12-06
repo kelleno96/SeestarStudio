@@ -203,7 +203,7 @@ struct SurveyObject: Identifiable, Hashable, Sendable {
             var n = 0
             for t in times {
                 let h = Astro.altAz(c, site: site, date: t)
-                if h.alt >= 15, (horizon?.visibility(h, radius: 0.8) ?? 1) >= 0.85 { n += 1 }
+                if h.alt >= 15, (horizon?.visibility(h, radius: 0.8) ?? 1) >= NightPlanner.Options().minClear { n += 1 }
             }
             if n > 0 { out[o.id] = Double(n) * step / 60 }
         }

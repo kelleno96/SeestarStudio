@@ -120,11 +120,17 @@ public enum HorizonSurvey {
         return (0..<3).map { b[$0] / a[$0][$0] }
     }
 
-    /// A frame far dimmer than the brightest sky seen within ±5 minutes has no sky in it (a tree fills it), so
-    /// its row fit is fitting bark. Gain is fixed, so level / exposure is radiance. The 0.15 factor tolerates
-    /// twilight's east–west gradient (the sunset side is several times brighter).
+    /// A frame far dimmer than the brightest sky seen nearby has no sky in it (a tree fills it), so its row
+    /// fit is fitting bark. Gain is fixed, so level / exposure is radiance. The 0.15 factor tolerates
+    /// twilight's east–west gradient (the sunset side is several times brighter). Neighbouring frames within
+    /// ±5 minutes are preferred; once the sweep outlives that window, fall back to the whole sweep.
     public static func skyFloor(for f: Frame, among all: [Frame]) -> Float {
-        guard let ref = all.filter({ abs($0.time.timeIntervalSince(f.time)) < 300 }).compactMap({ $0.radiance }).max() else { return 0 }
+        func radiance(within limit: TimeInterval?) -> [Double] {
+            all.filter { !($0.time == f.time && $0.pointing == f.pointing)   // never the frame itself
+                && (limit == nil || abs($0.time.timeIntervalSince(f.time)) < limit!) }.compactMap { $0.radiance }
+        }
+        let nearby = radiance(within: 300)
+        guard let ref = (nearby.isEmpty ? radiance(within: nil) : nearby).max() else { return 0 }
         return Float(0.15 * ref * f.exposure)
     }
 
@@ -246,11 +252,14 @@ public enum HorizonSurvey {
         var frames = [Frame]()
         var exposure = 0.02
         if let folder { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        // Pre-flight: one adaptive probe frame. A sweep started in daylight can't find any sky — every frame
+        // would classify as open sky and poison the map — so refuse to move the arm for 15 minutes pointlessly.
+        try await preflight(rig, to: points[0], site: site)
         for (k, p) in points.enumerated() {
             try Task.checkCancellation()
             progress(Progress(index: k, total: points.count, message: String(format: "Slewing to %.0f° %@", p.alt, Astro.compass(p.az)), map: nil))
             try await rig.slew(to: Astro.equatorial(p, site: site, date: Date()))
-            try await waitWhileSlewing(rig)
+            try await rig.waitWhileSlewing()
             var frame: Frame? = nil, raw: RigExposure? = nil
             for _ in 0..<4 {
                 progress(Progress(index: k, total: points.count, message: String(format: "Exposing %.3f s", exposure), map: nil))
@@ -265,6 +274,18 @@ public enum HorizonSurvey {
                 break
             }
             guard let f = frame, let e = raw else { continue }
+            // A frame that's still clipped after shortening can't be classified — its "sky" is sensor
+            // saturation everywhere. Keep it out of the map (it's still worth saving for inspection).
+            if f.p97 > 0.97 {
+                if let folder {
+                    var hdr = e.header
+                    hdr.set("MNT-ALT", f.pointing.alt, comment: "mount altitude, degrees")
+                    hdr.set("MNT-AZ", f.pointing.az, comment: "mount azimuth, degrees")
+                    try? FITS.write(e.cfa, header: hdr, to: folder.appendingPathComponent(String(format: "horizon_%02d.fits", k)), depth: .uint16)
+                }
+                progress(Progress(index: k + 1, total: points.count, message: String(format: "Point %d: sky still saturated — skipped", k + 1), map: nil))
+                continue
+            }
             frames.append(f)
             // Only frames that really contain sky steer the exposure; a tree filling the view must not.
             if f.p97 < 0.97, f.p97 > 2 * skyFloor(for: f, among: frames) { exposure *= 0.7 / Double(max(f.p97, 0.05)) }
@@ -280,13 +301,24 @@ public enum HorizonSurvey {
         return buildMap(frames, site: site, previous: previous)
     }
 
-    static func waitWhileSlewing(_ rig: SeestarRig) async throws {
-        try await Task.sleep(for: .seconds(1))
-        let start = Date()
-        while try await rig.client.bool("telescope/0", "slewing") {
-            if Date().timeIntervalSince(start) > 240 { throw AlpacaError.badResponse("slew didn't finish") }
-            try await Task.sleep(for: .milliseconds(400))
+    /// One adaptive wide-angle probe at the sweep's first pointing. Throws when even the shortest exposure
+    /// clips, i.e. the sky is daylight-bright and a silhouette survey can't work.
+    static func preflight(_ rig: SeestarRig, to p: AltAz, site: Site) async throws {
+        try await rig.slew(to: Astro.equatorial(p, site: site, date: Date()))
+        try await rig.waitWhileSlewing()
+        var exposure = 0.02
+        var clipped = true
+        for _ in 0..<4 {
+            let e = try await rig.expose(.wide, seconds: exposure, gain: 80)
+            let d = e.cfa.data
+            let p97 = Stats.percentile(Array(d.enumerated().filter { $0.offset % 17 == 0 }.map(\.element)), 0.97)
+            clipped = p97 > 0.97
+            if !clipped { return }
+            if exposure <= 0.0003 { break }
+            exposure *= 0.4
         }
-        try await Task.sleep(for: .seconds(1))   // let vibrations settle
+        if clipped {
+            throw AlpacaError.badResponse("The sky is still saturated at the shortest exposure — it's too bright to survey. Run the horizon sweep at twilight.")
+        }
     }
 }

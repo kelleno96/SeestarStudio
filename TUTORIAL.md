@@ -73,6 +73,11 @@ either camera. **Stop** halts everything, wherever it is.
 poles in silhouette. **Do it at twilight** — that's when the sky is bright and everything else is a
 black shape, which is exactly what the classifier wants.
 
+Before the sweep starts, the app probes the sky with one frame: if it's still daylight-bright the
+sweep refuses to run (every frame would classify as open sky and ruin the map) — try again at
+twilight. Any single frame that stays saturated mid-sweep is saved for inspection but kept out of
+the map.
+
 What comes back is an all-sky chart: blue = clear, red = blocked, grey = not surveyed.
 
 - It updates live as the sweep progresses.
@@ -99,8 +104,9 @@ Read the chart:
   separation appear below the chart.
 - The timeline underneath shows every target's row — scheduled blocks, and clear vs blocked stretches.
 
-Note: the Moon is drawn on the chart and its distance is shown, but tonight's plan does not yet
-avoid it. For visual targets near a bright Moon, nudge the target list yourself.
+The Moon is drawn on the chart and its distance from the selected target is shown. Tick **Keep
+clear of the Moon** and the plan treats any target within 30° of a Moon brighter than 40 % as
+blocked, scheduling it only once the Moon has moved away.
 
 ## Part 7 — Run it unattended
 
@@ -109,6 +115,9 @@ Still on *Sky map & plan*, the **Run the plan** card:
 1. Set sub length and gain (gain 200 matches the Seestar's own darks — see below).
 2. Pick the filter mode: leave as is, IR-cut, LP, or **LP, then IR-cut** (LP for the first hours for
    hydrogen targets, then IR-cut — set how many hours).
+
+The plan already accounts for ~3 minutes of slew + plate-solve centring after each target switch,
+so the integration times it promises are the times you'll actually get.
 3. **Take darks automatically** is on by default: when the sensor temperature leaves the range your
    dark library covers (at that gain), the run shoots a master dark through the built-in dark filter
    — the arm doesn't move for it.

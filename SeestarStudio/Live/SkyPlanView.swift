@@ -12,6 +12,7 @@ struct SkyPlanView: View {
     @State private var selected: String?
     @State private var hover: AltAz?
     @State private var playing = false
+    @State private var avoidMoon = UserDefaults.standard.bool(forKey: "planAvoidMoon")
 
     var site: Site? { model.live.status?.site ?? model.live.horizon?.site }
 
@@ -54,16 +55,18 @@ struct SkyPlanView: View {
             }
             .padding(28)
         }
-        .task(id: PlanKey(targets: targets, mapStamp: live.horizon?.cells.hashValue ?? 0, site: site)) { await replan() }
+        .task(id: PlanKey(targets: targets, mapStamp: live.horizon?.cells.hashValue ?? 0, site: site, avoidMoon: avoidMoon)) { await replan() }
         .onChange(of: targets) { PlanStore.save(targets) }
+        .onChange(of: avoidMoon) { UserDefaults.standard.set(avoidMoon, forKey: "planAvoidMoon") }
     }
 
-    struct PlanKey: Equatable { var targets: [PlanTarget]; var mapStamp: Int; var site: Site? }
+    struct PlanKey: Equatable { var targets: [PlanTarget]; var mapStamp: Int; var site: Site?; var avoidMoon: Bool }
 
     func replan() async {
         guard let site else { plan = nil; return }
         let t = targets, map = model.live.horizon
-        let p = await Task.detached(priority: .userInitiated) { NightPlanner.plan(targets: t, site: site, horizon: map) }.value
+        var o = NightPlanner.Options(); o.avoidMoon = avoidMoon
+        let p = await Task.detached(priority: .userInitiated) { NightPlanner.plan(targets: t, site: site, horizon: map, options: o) }.value
         plan = p
         if time < p.start || time > p.end { time = Date() >= p.start && Date() <= p.end ? Date() : p.start }
         // Testing hooks: `-planSelect "M 42" -planHour 1.5` (hours after the plan starts)
@@ -198,6 +201,12 @@ struct SkyPlanView: View {
                         .buttonStyle(.plain).foregroundStyle(Theme.faint)
                 }
             }
+            Toggle("Keep clear of the Moon", isOn: $avoidMoon)
+                .help("Skip a target while the Moon is within 30° of it and more than 40 % lit — the bright sky washes out faint targets.")
+            if avoidMoon {
+                Text("Targets within 30° of a Moon brighter than 40 % are treated as blocked until it moves away.")
+                    .font(.caption).foregroundStyle(Theme.muted)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
@@ -262,7 +271,7 @@ struct AllSkyChart: View {
         return targets.map { t in
             let vis = plan.visibility[t.name] ?? []
             return Track(name: t.name, points: times.enumerated().map { i, d in
-                (d, Astro.altAz(t.coord, site: plan.site, date: d), i < vis.count ? vis[i] >= 0.85 : false)
+                (d, Astro.altAz(t.coord, site: plan.site, date: d), i < vis.count ? vis[i] >= plan.minClear : false)
             })
         }
     }
@@ -537,7 +546,7 @@ private struct TimelineCard: View {
                                 let t0 = plan.start.addingTimeInterval(Double(i) * plan.step)
                                 let up = Astro.altAz(t.coord, site: plan.site, date: t0.addingTimeInterval(plan.step / 2)).alt > 15
                                 if up {
-                                    Rectangle().fill(v >= 0.85 ? Theme.good.opacity(0.25) : Theme.bad.opacity(0.3))
+                                    Rectangle().fill(v >= plan.minClear ? Theme.good.opacity(0.25) : Theme.bad.opacity(0.3))
                                         .frame(width: max(1, w * CGFloat(plan.step / total)), height: 22)
                                         .offset(x: x(t0), y: y).allowsHitTesting(false)
                                 }
@@ -766,10 +775,10 @@ private struct SelectedTargetInfo: View {
                 Button { onClose() } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(Theme.faint)
             }
             HStack(spacing: 6) {
-                Circle().fill(h.alt < 15 ? Color.gray : (vis >= 0.85 ? Theme.good : Theme.bad)).frame(width: 8, height: 8)
+                Circle().fill(h.alt < 15 ? Color.gray : (vis >= plan.minClear ? Theme.good : Theme.bad)).frame(width: 8, height: 8)
                 Text("At \(Fmt.time(time)): ").font(.callout) +
                 Text(String(format: "alt %.0f°, az %.0f° %@ — ", h.alt, h.az, Astro.compass(h.az))).font(.callout.monospacedDigit()) +
-                Text(h.alt < 0 ? "below the horizon" : h.alt < 15 ? "too low" : vis >= 0.85 ? "clear" : String(format: "blocked (%.0f%% clear)", vis * 100)).font(.callout.weight(.semibold))
+                Text(h.alt < 0 ? "below the horizon" : h.alt < 15 ? "too low" : vis >= plan.minClear ? "clear" : String(format: "blocked (%.0f%% clear)", vis * 100)).font(.callout.weight(.semibold))
             }
             Group {
                 Text("Clear tonight: " + (windows.isEmpty ? "never" : windows.map { "\(Fmt.time($0.0))–\(Fmt.time($0.1))" }.joined(separator: ", ")))

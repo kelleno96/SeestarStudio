@@ -135,6 +135,17 @@ public final class SeestarRig: @unchecked Sendable {
 
     public func stop() async throws { try await client.put(Self.telescope, "abortslew", timeout: 10) }
 
+    /// Wait until the mount reports it has finished moving, plus a beat for vibrations to settle.
+    public func waitWhileSlewing(limit: TimeInterval = 240) async throws {
+        try await Task.sleep(for: .seconds(1))
+        let start = Date()
+        while try await client.bool(Self.telescope, "slewing") {
+            if Date().timeIntervalSince(start) > limit { throw AlpacaError.badResponse("still moving after \(Int(limit)) s") }
+            try await Task.sleep(for: .milliseconds(400))
+        }
+        try await Task.sleep(for: .seconds(1))
+    }
+
     public func setTracking(_ on: Bool) async throws {
         try await client.put(Self.telescope, "tracking", ["Tracking": on ? "true" : "false"])
     }
