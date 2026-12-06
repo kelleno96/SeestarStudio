@@ -8,7 +8,7 @@ typealias RGB = (Double, Double, Double)
 struct ThemePalette: Identifiable {
     let id: String
     let label: String
-    var bg, panel, card, stroke, accent, warm, good, bad, muted, faint: Color
+    var bg, panel, card, stroke, accent, warm, good, bad, muted, faint, fg: Color
     /// Card corners: soft and modern for Studio, near-square for the retro palette.
     var cornerRadius: CGFloat
     /// All-sky chart map colours (background render and legend).
@@ -26,6 +26,7 @@ struct ThemePalette: Identifiable {
         bad: Color(red: 1.0, green: 0.42, blue: 0.42),
         muted: .white.opacity(0.55),
         faint: .white.opacity(0.35),
+        fg: .white,
         cornerRadius: 14,
         chartClear: (0.16, 0.30, 0.48), chartBlocked: (0.45, 0.20, 0.16), chartUnknown: (0.22, 0.22, 0.22))
 
@@ -43,6 +44,7 @@ struct ThemePalette: Identifiable {
         bad: Color(red: 0.62, green: 0.05, blue: 0.05),
         muted: .red.opacity(0.6),
         faint: .red.opacity(0.38),
+        fg: Color(red: 1.0, green: 0.45, blue: 0.4),
         cornerRadius: 3,
         chartClear: (0.30, 0.05, 0.05), chartBlocked: (0.08, 0.0, 0.0), chartUnknown: (0.16, 0.09, 0.09))
 
@@ -81,7 +83,22 @@ enum Theme {
     static var bad: Color { palette.bad }
     static var muted: Color { palette.muted }
     static var faint: Color { palette.faint }
+    static var fg: Color { palette.fg }
     static var cornerRadius: CGFloat { palette.cornerRadius }
+}
+
+/// Strips the system sidebar material and default text colour in night-vision mode so the window
+/// is pure black with red everywhere. Studio keeps the standard translucent sidebar.
+struct NightSkin: ViewModifier {
+    func body(content: Content) -> some View {
+        if Theme.palette.id == "night" {
+            content.scrollContentBackground(.hidden)
+                .background(Theme.bg)
+                .foregroundStyle(Theme.fg)
+        } else {
+            content
+        }
+    }
 }
 
 /// Rebuilds its content when the theme changes. Every view reads `Theme` directly, which SwiftUI
