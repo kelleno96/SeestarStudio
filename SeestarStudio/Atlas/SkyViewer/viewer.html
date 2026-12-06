@@ -1,0 +1,124 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #05070b; overflow: hidden; }
+  #al { position: absolute; inset: 0; }
+  /* Aladin's own chrome is replaced by the app's controls. */
+  .aladin-location, .aladin-logo-container, .aladin-fov, .aladin-status-bar { display: none !important; }
+</style>
+</head>
+<body>
+<div id="al"></div>
+<script type="module">
+import A from "./aladin.js";
+const post = (m) => { try { window.webkit.messageHandlers.studio.postMessage(m); } catch (e) {} };
+let aladin, fovLayer, layers = {}, byId = {}, fovSize = [0.672, 1.195], showFov = true;
+
+// One catalogue layer per status so each gets its own colour.
+const STYLES = {
+  imaged:  { color: '#f2c14e', label: '#f7d98b' },   // already in your library
+  plan:    { color: '#5ab0ff', label: '#a9d4ff' },   // on tonight's plan
+  clear:   { color: '#6fdc8c', label: '#b8f0c8' },   // clear from your yard tonight
+  other:   { color: '#c9d1dc', label: '#c9d1dc' },   // everything else
+};
+
+function drawShape(source, ctx, view) {
+  // Ellipse sized to the object's catalogue size (min 10 px) so big nebulae read as big.
+  const d = source.data, s = STYLES[d.status] || STYLES.other;
+  const pxPerDeg = view.width / (Array.isArray(view.fov) ? view.fov[0] : view.fov);
+  const r = Math.max(5, (d.size || 0) / 60 * pxPerDeg / 2);
+  ctx.strokeStyle = s.color; ctx.lineWidth = d.selected ? 2.5 : 1.3;
+  ctx.beginPath(); ctx.arc(source.x, source.y, r, 0, 2 * Math.PI); ctx.stroke();
+}
+
+A.init.then(() => {
+  // Our survey goes in as the starting survey: otherwise Aladin first tries its default one from a server
+  // that may be unreachable (offline, or blocked) and holds ours back until that times out.
+  const hips = A.imageHiPS('studio://app/hips/DSSColor', {
+    name: 'DSS colour', imgFormat: 'jpeg', maxOrder: 9, cooFrame: 'equatorial',
+    errorCallback: (e) => console.error('survey failed: ' + e),
+  });
+  aladin = A.aladin('#al', {
+    survey: hips,
+    fov: 70, target: '0 +60', projection: 'SIN', cooFrame: 'equatorial',
+    showReticle: false, showZoomControl: false, showFullscreenControl: false, showLayersControl: false,
+    showGotoControl: false, showFrame: false, showCooGrid: false, showProjectionControl: false,
+    showSettingsControl: false, showShareControl: false, showContextMenu: false, showCooGridControl: false,
+    showSimbadPointerControl: false, showStatusBar: false,
+  });
+  // Two tiers per status: "major" (Messier, named, imaged, planned) always shows; "minor" only when zoomed in.
+  for (const tier of ['minor', 'major']) {
+    for (const k of ['other', 'clear', 'plan', 'imaged']) {
+      const c = A.catalog({ name: tier + k, shape: drawShape, displayLabel: true, labelColumn: 'name',
+                            labelColor: STYLES[k].label,
+                            labelFont: (tier === 'major' ? '600 12px' : '11px') + ' -apple-system, sans-serif', onClick: 'none' });
+      layers[tier + ':' + k] = c;
+      aladin.addCatalog(c);
+    }
+  }
+  fovLayer = A.graphicOverlay({ color: '#ff6a6a', lineWidth: 2 });
+  aladin.addOverlay(fovLayer);
+
+  aladin.on('objectClicked', (o) => { if (o && o.data && o.data.id) post({ type: 'pick', id: o.data.id }); });
+  aladin.on('click', (e) => {
+    if (e && e.isDragging) return;
+    // A click on empty sky reports its position (lets the app offer "frame here").
+    if (e && e.ra !== undefined) post({ type: 'sky', ra: e.ra, dec: e.dec });
+  });
+  aladin.on('positionChanged', () => { updateFov(); report(); });
+  aladin.on('zoomChanged', () => { tiers(); updateFov(); report(); });
+  updateFov();
+  post({ type: 'ready' });
+});
+
+// Minor objects only once zoomed in, so the wide view stays readable.
+function tiers() {
+  const zoomedIn = aladin.getFov()[0] < 15;
+  for (const k in layers) if (k.startsWith('minor:')) { zoomedIn ? layers[k].show() : layers[k].hide(); }
+}
+
+function report() {
+  const [ra, dec] = aladin.getRaDec();
+  post({ type: 'view', ra, dec, fov: aladin.getFov()[0] });
+}
+
+// Seestar field of view, centred on the view, north up.
+function updateFov() {
+  if (!fovLayer) return;
+  fovLayer.removeAll();
+  if (!showFov) return;
+  const [ra, dec] = aladin.getRaDec();
+  const w = fovSize[0] / 2, h = fovSize[1] / 2, c = Math.cos(dec * Math.PI / 180) || 1e-3;
+  const pts = [[-w, -h], [w, -h], [w, h], [-w, h]].map(([x, y]) => [ra + x / c, dec + y]);
+  fovLayer.add(A.polygon(pts));
+}
+
+// --- Called from Swift -----------------------------------------------------
+window.studio = {
+  setObjects(list) {
+    for (const k in layers) layers[k].removeAll();
+    byId = {};
+    const groups = {};
+    for (const o of list) {
+      const s = A.source(o.ra, o.dec, { id: o.id, name: o.name, size: o.size, status: o.status });
+      byId[o.id] = s;
+      const key = (o.major ? 'major' : 'minor') + ':' + (STYLES[o.status] ? o.status : 'other');
+      (groups[key] = groups[key] || []).push(s);
+    }
+    for (const k in groups) layers[k].addSources(groups[k]);
+    tiers();
+  },
+  goTo(ra, dec, fov) { aladin.gotoRaDec(ra, dec); if (fov) aladin.setFoV(fov); },
+  select(id) {
+    for (const k in byId) byId[k].data.selected = (k === id);
+    for (const k in layers) layers[k].reportChange();
+  },
+  setFov(on, w, h) { showFov = on; if (w) fovSize = [w, h]; updateFov(); },
+  setFoV(f) { aladin.setFoV(f); },
+};
+</script>
+</body>
+</html>

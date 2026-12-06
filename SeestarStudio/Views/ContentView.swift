@@ -17,7 +17,10 @@ struct ContentView: View {
                 case .targets: TargetsView()
                 case .stacks: StacksGalleryView()
                 case .atlas: AtlasView()
+                case .survey: SkySurveyView()
                 case .device: DeviceView()
+                case .live: LiveView()
+                case .skyplan: SkyPlanView()
                 case .activity: ActivityView()
                 case .target(let name): TargetDetailView(targetName: name)
                 }
@@ -54,6 +57,7 @@ struct Sidebar: View {
                 Label("Targets", systemImage: "square.grid.2x2").tag(SidebarItem.targets)
                 Label("All stacks", systemImage: "photo.stack").tag(SidebarItem.stacks)
                 Label("Sky atlas", systemImage: "globe.americas").tag(SidebarItem.atlas)
+                Label("Sky survey", systemImage: "sparkles").tag(SidebarItem.survey)
             }
             Section("Telescope") {
                 HStack {
@@ -69,6 +73,14 @@ struct Sidebar: View {
                         }
                     }
                 }.tag(SidebarItem.device)
+                HStack {
+                    Label("Live control", systemImage: "dot.radiowaves.left.and.right")
+                    Spacer()
+                    if model.live.isConnected {
+                        Circle().fill(model.live.status?.slewing == true ? Theme.warm : Theme.good).frame(width: 7, height: 7)
+                    }
+                }.tag(SidebarItem.live)
+                Label("Sky map & plan", systemImage: "binoculars").tag(SidebarItem.skyplan)
                 HStack {
                     Label("Activity", systemImage: "gauge.with.dots.needle.67percent")
                     Spacer()

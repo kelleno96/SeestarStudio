@@ -1,0 +1,198 @@
+import XCTest
+@testable import StudioCore
+
+final class LiveTests: XCTestCase {
+    /// ImageBytes sends the first index (x) slowest; we must produce row-major output.
+    func testImageBytesOrdering() throws {
+        let W = 3, H = 2
+        var d = Data()
+        for v: Int32 in [1, 0, 0, 0, 44, 2, 8, 2, Int32(W), Int32(H), 0] { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        // pixel(x, y) = 10*x + y, sent x-major
+        for x in 0..<W { for y in 0..<H { withUnsafeBytes(of: UInt16(10 * x + y).littleEndian) { d.append(contentsOf: $0) } } }
+        let img = try AlpacaClient.parseImageBytes(d)
+        XCTAssertEqual(img.width, W); XCTAssertEqual(img.height, H)
+        for y in 0..<H { for x in 0..<W { XCTAssertEqual(img[x, y, 0] * 65535, Float(10 * x + y), accuracy: 0.01) } }
+    }
+
+    func testImageBytesError() {
+        var d = Data()
+        for v: Int32 in [1, 1031, 0, 0, 44, 0, 0, 0, 0, 0, 0] { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        d.append(contentsOf: Array("Not connected".utf8))
+        XCTAssertThrowsError(try AlpacaClient.parseImageBytes(d)) { e in
+            XCTAssertEqual((e as? AlpacaError)?.errorDescription, "Not connected")
+        }
+    }
+
+    func testAltAzRoundTrip() {
+        let site = Site(latitude: 37.3414, longitude: -121.6429)
+        let date = Date(timeIntervalSince1970: 1_794_000_000)
+        for (ra, dec) in [(10.0, 20.0), (200.0, -10.0), (38.9, 61.6), (300.0, 80.0)] {
+            let h = Astro.altAz(SkyCoord(ra: ra, dec: dec), site: site, date: date)
+            let back = Astro.equatorial(h, site: site, date: date)
+            XCTAssertEqual(back.separation(SkyCoord(ra: ra, dec: dec)), 0, accuracy: 1e-6)
+        }
+    }
+
+    /// Polaris sits at roughly the site latitude, due north.
+    func testPolaris() {
+        let site = Site(latitude: 37.3414, longitude: -121.6429)
+        let h = Astro.altAz(SkyCoord(ra: 37.95, dec: 89.264), site: site, date: Date())
+        XCTAssertEqual(h.alt, 37.36, accuracy: 0.8)
+        XCTAssertTrue(h.az < 2 || h.az > 358)
+    }
+
+    /// Reference: at Lick Observatory on 2026-06-21 the Sun sets ≈ 03:32 UTC (20:32 PDT), sun altitude ≈ −0.8°.
+    func testSunset() {
+        let site = Site(latitude: 37.3414, longitude: -121.6429)
+        let noonUTC = ISO8601DateFormatter().date(from: "2026-06-21T19:00:00Z")!
+        let set = Astro.nextSunCrossing(altitude: -0.833, rising: false, site: site, from: noonUTC)!
+        let expected = ISO8601DateFormatter().date(from: "2026-06-22T03:33:00Z")!
+        XCTAssertEqual(set.timeIntervalSince(expected), 0, accuracy: 240)
+    }
+}
+
+final class HorizonTests: XCTestCase {
+    func testCameraModelCentreAndEdges() {
+        let cam = WideCameraModel()
+        let p = AltAz(alt: 30, az: 100)
+        let c = cam.altAz(x: 1080, y: 1920, pointing: p)
+        XCTAssertEqual(c.alt, 30, accuracy: 1e-6); XCTAssertEqual(c.az, 100, accuracy: 1e-6)
+        let top = cam.altAz(x: 1080, y: 0, pointing: p)
+        XCTAssertEqual(top.alt, 30 + cam.fieldHeight / 2, accuracy: 1e-6)    // up in the image = higher
+        let right = cam.altAz(x: 2160, y: 1920, pointing: AltAz(alt: 0, az: 100))
+        XCTAssertEqual(right.az, 100 + cam.fieldWidth / 2, accuracy: 1e-6)  // right = increasing azimuth
+    }
+
+    /// Synthetic frame: bright sky over a dark wall, with a small bright lamp on the wall.
+    func frame(skyRows: Int, skyLevel: Float, lamp: Bool, exposure: Double, time: Date) -> HorizonSurvey.Frame {
+        let W = 2160, H = 3840
+        var d = [Float](repeating: 0.15, count: W * H)
+        for y in 0..<skyRows { for x in 0..<W { d[y * W + x] = skyLevel } }
+        if lamp { for y in 2400..<2480 { for x in 1000..<1080 { d[y * W + x] = 0.99 } } }
+        return HorizonSurvey.Frame(cfa: Image(width: W, height: H, channels: 1, data: d), pointing: AltAz(alt: 18, az: 0), exposure: exposure, time: time)
+    }
+
+    func testSkyMaskDropsLampKeepsSky() {
+        let f = frame(skyRows: 1200, skyLevel: 0.8, lamp: true, exposure: 0.01, time: Date())
+        let m = HorizonSurvey.skyMask(f, floor: HorizonSurvey.skyFloor(for: f, among: [f]))
+        let W = f.width
+        XCTAssertTrue(m[20 * W + 100])                       // sky
+        XCTAssertFalse(m[(2440 / 8) * W + 1040 / 8])         // lamp removed
+        XCTAssertFalse(m[400 * W + 100])                     // wall
+    }
+
+    /// A frame that's all tree must not be called sky just because its brightest pixels are bright-ish.
+    func testObstructedFrameUsesNeighbourSkyLevel() {
+        let t = Date()
+        let open = frame(skyRows: 1200, skyLevel: 0.7, lamp: false, exposure: 0.01, time: t)
+        var tree = frame(skyRows: 0, skyLevel: 0, lamp: false, exposure: 0.12, time: t.addingTimeInterval(40))
+        for i in stride(from: 0, to: tree.lum.count, by: 3) { tree.lum[i] = 0.45 }    // lit bark
+        tree.p97 = 0.45
+        let floor = HorizonSurvey.skyFloor(for: tree, among: [open, tree])
+        XCTAssertGreaterThan(floor, 0.9)                     // real sky would be ~12× brighter at this exposure
+        XCTAssertFalse(HorizonSurvey.skyMask(tree, floor: floor).contains(true))
+    }
+
+    func testMapQueries() {
+        var m = HorizonMap()
+        for alt in stride(from: 0.25, to: 90, by: 0.5) {
+            for az in stride(from: 0.25, to: 360, by: 0.5) {
+                // a 30°-high tree between azimuth 90 and 120, open elsewhere above 10°
+                let blocked = alt < 10 || (az >= 90 && az < 120 && alt < 30)
+                m.set(alt: alt, az: az, clear: blocked ? 0 : 1)
+            }
+        }
+        XCTAssertTrue(m.isClear(AltAz(alt: 45, az: 100)))
+        XCTAssertFalse(m.isClear(AltAz(alt: 20, az: 100)))
+        XCTAssertTrue(m.isClear(AltAz(alt: 20, az: 200)))
+        XCTAssertFalse(m.isClear(AltAz(alt: 5, az: 200)))
+        let prof = m.horizonProfile()
+        XCTAssertEqual(prof[100], 30, accuracy: 0.6)
+        XCTAssertEqual(prof[200], 10, accuracy: 0.6)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("hz-test.json")
+        try? m.save(url)
+        let back = HorizonMap.load(url)
+        XCTAssertEqual(back?.cells == m.cells, true)
+        XCTAssertEqual(back?.resolution, m.resolution)
+    }
+}
+
+final class PlannerTests: XCTestCase {
+    func testPlanAvoidsObstruction() {
+        let site = Site(latitude: 37.3414, longitude: -121.6429)
+        // A 40°-tall tree across the whole east (az 45–135); open above 15° elsewhere.
+        var hz = HorizonMap()
+        for alt in stride(from: 0.25, to: 90, by: 0.5) {
+            for az in stride(from: 0.25, to: 360, by: 0.5) {
+                hz.set(alt: alt, az: az, clear: (az > 45 && az < 135 && alt < 40) ? 0 : 1)
+            }
+        }
+        let now = ISO8601DateFormatter().date(from: "2026-11-12T03:00:00Z")!   // 7 pm PST
+        let m42 = PlanTarget(name: "M 42", coord: SkyCoord(ra: 83.82, dec: -5.39), wantedMinutes: 600)   // rises in the east
+        let plan = NightPlanner.plan(targets: [m42], site: site, horizon: hz, now: now)
+        XCTAssertFalse(plan.blocks.isEmpty)
+        for b in plan.blocks {
+            // every scheduled moment must be in clear sky
+            var t = b.start
+            while t < b.end {
+                let h = Astro.altAz(m42.coord, site: site, date: t.addingTimeInterval(150))
+                XCTAssertTrue(hz.isClear(h), "scheduled behind the tree at \(t): alt \(h.alt) az \(h.az)")
+                t = t.addingTimeInterval(plan.step)
+            }
+        }
+        // Without the tree it would start earlier.
+        let open = NightPlanner.plan(targets: [m42], site: site, horizon: nil, now: now)
+        XCTAssertLessThan(open.blocks.first!.start, plan.blocks.first!.start)
+        XCTAssertLessThan(plan.end.timeIntervalSince(plan.start), 14 * 3600)
+    }
+}
+
+final class PlanTestRunTests: XCTestCase {
+    /// A short test run ends when asked, not at dawn.
+    func testEndAtClampsPlan() {
+        let site = Site(latitude: 37.3414, longitude: -121.6429)
+        let now = ISO8601DateFormatter().date(from: "2026-11-12T03:30:00Z")!   // 7:30 pm PST, dark
+        var o = NightPlanner.Options()
+        o.endAt = now.addingTimeInterval(300); o.step = 60; o.minBlockMinutes = 1
+        let m31 = PlanTarget(name: "M 31", coord: SkyCoord(ra: 10.68, dec: 41.27))
+        let p = NightPlanner.plan(targets: [m31], site: site, horizon: nil, now: now, options: o)
+        XCTAssertEqual(p.end.timeIntervalSince(now), 300, accuracy: 1)
+        XCTAssertEqual(p.blocks.count, 1)
+        XCTAssertEqual(p.blocks.first?.minutes ?? 0, 5, accuracy: 0.01)
+    }
+}
+
+final class PrecessionTests: XCTestCase {
+    func testPrecessionRoundTripAndMagnitude() {
+        let d = ISO8601DateFormatter().date(from: "2026-11-12T03:30:00Z")!
+        let m31 = SkyCoord(ra: 10.6847, dec: 41.2690)
+        let now = Astro.toJNow(m31, date: d)
+        XCTAssertEqual(Astro.toJ2000(now, date: d).separation(m31), 0, accuracy: 1e-9)
+        // ~26.9 years of precession: M 31 moves ≈ +0.37° in RA and +0.15° in Dec (Stellarium JNow 11.06°, +41.42°).
+        XCTAssertEqual(now.ra, 11.06, accuracy: 0.03)
+        XCTAssertEqual(now.dec, 41.42, accuracy: 0.03)
+    }
+}
+
+final class MoonTests: XCTestCase {
+    /// Full moon 2026-10-26 ~04:12 UTC (moon opposite the sun); new moon 2026-11-09 ~07:02 UTC.
+    func testMoonPhase() {
+        let f = ISO8601DateFormatter()
+        XCTAssertGreaterThan(Astro.moonIllumination(f.date(from: "2026-10-26T04:12:00Z")!), 0.98)
+        XCTAssertLessThan(Astro.moonIllumination(f.date(from: "2026-11-09T07:02:00Z")!), 0.02)
+    }
+}
+
+final class DarkNeedTests: XCTestCase {
+    func testNeedsDarksByGainAndTemperature() {
+        let u = URL(fileURLWithPath: "/tmp/x.fit")
+        let lib = [DarkInfo(url: u, exposure: 10, temperature: 16, date: nil, gain: 200),
+                   DarkInfo(url: u, exposure: 20, temperature: 27.9, date: nil, gain: nil)]   // nil = Seestar default 200
+        XCTAssertFalse(DarkLibrary.needsDarks(temperature: 15.2, gain: 200, in: lib))   // within 1° of the range
+        XCTAssertTrue(DarkLibrary.needsDarks(temperature: 14.9, gain: 200, in: lib))    // colder than any dark − 1°
+        XCTAssertTrue(DarkLibrary.needsDarks(temperature: 29.0, gain: 200, in: lib))
+        XCTAssertTrue(DarkLibrary.needsDarks(temperature: 20, gain: 80, in: lib))       // no gain-80 darks at all
+        XCTAssertEqual(DarkLibrary.matching(gain: 200, in: lib).count, 2)
+        XCTAssertEqual(DarkInfo.from(URL(fileURLWithPath: "/tmp/MasterDark_10_15.0s_14.6C_g80_20261111-230000.fit"))?.temperature, 14.6)
+    }
+}

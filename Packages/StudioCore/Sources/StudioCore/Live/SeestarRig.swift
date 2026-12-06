@@ -1,0 +1,240 @@
+import Foundation
+
+public enum RigCamera: Int, CaseIterable, Sendable, Codable, Identifiable {
+    case telephoto = 0, wide = 1
+    public var id: Int { rawValue }
+    public var device: String { "camera/\(rawValue)" }
+    public var label: String { self == .telephoto ? "Telephoto" : "Wide angle" }
+}
+
+/// One poll of everything the UI shows. Fields are optional: a single failing property shouldn't blank the panel.
+public struct RigStatus: Sendable, Equatable {
+    public var atPark: Bool?
+    public var atHome: Bool?
+    public var slewing: Bool?
+    public var tracking: Bool?
+    public var altitude: Double?
+    public var azimuth: Double?
+    public var ra: Double?               // degrees
+    public var dec: Double?
+    public var site: Site?
+    public var filterIndex: Int?
+    public var focuser: Int?
+    public var sensorTemperature: Double?
+    public var dewHeater: Bool?
+    public var cameraState: Int?         // ASCOM CameraStates: 0 idle, 1 waiting, 2 exposing, 3 reading, 4 download, 5 error
+    public var updated = Date()
+    public init() {}
+
+    /// The arm reports about −90° altitude when folded, whatever AtPark says.
+    public var armClosed: Bool { (altitude ?? 0) < -80 }
+}
+
+public struct RigExposure: Sendable {
+    public var cfa: Image                // raw Bayer mosaic, 0…1
+    public var header: FITSHeader
+    public init(cfa: Image, header: FITSHeader) { self.cfa = cfa; self.header = header }
+}
+
+/// A Seestar driven over ASCOM Alpaca. Every method that moves hardware is explicit and named for what it does.
+public final class SeestarRig: @unchecked Sendable {
+    public let client: AlpacaClient
+    public private(set) var filterNames: [String] = []
+    public private(set) var devices: [AlpacaDeviceInfo] = []
+    /// The mount's coordinate frame (ASCOM EquatorialSystem: 1 = JNow, 2 = J2000). Everything outside this
+    /// class is J2000; we convert at the boundary.
+    public private(set) var mountUsesJNow = true
+    private var lastGain: [Int: Int] = [:]
+    public var name: String { devices.first { $0.type == "Telescope" }?.name.replacingOccurrences(of: " Telescope", with: "") ?? "Seestar" }
+
+    static let telescope = "telescope/0", wheel = "filterwheel/0", focuser = "focuser/0", dew = "switch/0"
+    /// The Seestar's own FITS files say GRBG for this sensor in this orientation.
+    public static let bayerPattern = "GRBG"
+
+    public init(server: AlpacaServer) { client = AlpacaClient(server: server) }
+
+    // MARK: Connection (never moves anything)
+
+    public func connect() async throws {
+        devices = try await client.configuredDevices()
+        guard devices.contains(where: { $0.type == "Telescope" }) else {
+            throw AlpacaError.badResponse("no telescope device on this Alpaca server")
+        }
+        try await client.put(Self.telescope, "connected", ["Connected": "true"])
+        for d in [RigCamera.telephoto.device, RigCamera.wide.device, Self.wheel, Self.focuser, Self.dew] {
+            _ = try? await client.put(d, "connected", ["Connected": "true"])
+        }
+        filterNames = (try? await client.strings(Self.wheel, "names")) ?? []
+        if let sys = try? await client.int(Self.telescope, "equatorialsystem") { mountUsesJNow = sys != 2 }
+    }
+
+    func toMount(_ c: SkyCoord) -> SkyCoord { mountUsesJNow ? Astro.toJNow(c) : c }
+    func fromMount(_ c: SkyCoord) -> SkyCoord { mountUsesJNow ? Astro.toJ2000(c) : c }
+
+    public func disconnect() async {
+        for d in [Self.telescope, RigCamera.telephoto.device, RigCamera.wide.device, Self.wheel, Self.focuser, Self.dew] {
+            _ = try? await client.put(d, "connected", ["Connected": "false"], timeout: 8)
+        }
+    }
+
+    public func status() async -> RigStatus {
+        let c = client, t = Self.telescope
+        async let atPark = try? c.bool(t, "atpark")
+        async let atHome = try? c.bool(t, "athome")
+        async let slewing = try? c.bool(t, "slewing")
+        async let tracking = try? c.bool(t, "tracking")
+        async let alt = try? c.double(t, "altitude")
+        async let az = try? c.double(t, "azimuth")
+        async let ra = try? c.double(t, "rightascension")
+        async let dec = try? c.double(t, "declination")
+        async let lat = try? c.double(t, "sitelatitude")
+        async let lon = try? c.double(t, "sitelongitude")
+        async let filt = try? c.int(Self.wheel, "position")
+        async let foc = try? c.int(Self.focuser, "position")
+        async let temp = try? c.double(Self.focuser, "temperature")
+        async let dew = try? c.bool(Self.dew, "getswitch", ["Id": "0"])
+        async let cam = try? c.int(RigCamera.telephoto.device, "camerastate")
+        var s = RigStatus()
+        s.atPark = await atPark; s.atHome = await atHome; s.slewing = await slewing; s.tracking = await tracking
+        s.altitude = await alt; s.azimuth = await az
+        if let r = await ra, let d = await dec {
+            let j = fromMount(SkyCoord(ra: r * 15, dec: d))
+            s.ra = j.ra; s.dec = j.dec
+        }
+        if let la = await lat, let lo = await lon { s.site = Site(latitude: la, longitude: lo) }
+        s.filterIndex = await filt; s.focuser = await foc; s.sensorTemperature = await temp
+        s.dewHeater = await dew; s.cameraState = await cam
+        s.updated = Date()
+        return s
+    }
+
+    public func filterName(_ i: Int?) -> String? {
+        guard let i, filterNames.indices.contains(i) else { return nil }
+        return filterNames[i]
+    }
+
+    // MARK: Motion — each of these physically moves the arm
+
+    /// Unfold the arm. The Seestar driver reports AtPark = false even while folded, so Unpark is a no-op;
+    /// a GoTo is what unfolds it. We aim at a safe spot: 60° up, due south.
+    public func openArm() async throws {
+        if (try? await client.bool(Self.telescope, "atpark")) == true {
+            try await client.put(Self.telescope, "unpark", timeout: 120)
+        }
+        let lat = try await client.double(Self.telescope, "sitelatitude")
+        let lon = try await client.double(Self.telescope, "sitelongitude")
+        let target = Astro.equatorial(AltAz(alt: 60, az: 180), site: Site(latitude: lat, longitude: lon), date: Date())
+        try await slew(to: target)
+    }
+
+    /// Fold the arm (ASCOM Park). Returns once the driver accepts the command; poll status for completion.
+    public func closeArm() async throws {
+        _ = try? await client.put(Self.telescope, "abortslew", timeout: 10)
+        try await client.put(Self.telescope, "park", timeout: 180)
+    }
+
+    public func stop() async throws { try await client.put(Self.telescope, "abortslew", timeout: 10) }
+
+    public func setTracking(_ on: Bool) async throws {
+        try await client.put(Self.telescope, "tracking", ["Tracking": on ? "true" : "false"])
+    }
+
+    /// Start a GoTo. This unfolds the arm if needed. Tracking can't be switched on while the arm is folded
+    /// (the driver says "below horizon"), and the Seestar starts tracking by itself after a GoTo, so we don't
+    /// touch it here; callers that wait for the slew can call `ensureTracking()` afterwards.
+    public func slew(to c: SkyCoord) async throws {
+        if (try? await client.bool(Self.telescope, "atpark")) == true {
+            try await client.put(Self.telescope, "unpark", timeout: 120)
+        }
+        let m = toMount(c)
+        try await client.put(Self.telescope, "slewtocoordinatesasync",
+                             ["RightAscension": String(Astro.norm360(m.ra) / 15), "Declination": String(m.dec)])
+    }
+
+    /// Tell the mount it is actually pointing at `c` (J2000), e.g. from a plate solve. Fixes its pointing model.
+    public func sync(to c: SkyCoord) async throws {
+        let m = toMount(c)
+        try await client.put(Self.telescope, "synctocoordinates",
+                             ["RightAscension": String(Astro.norm360(m.ra) / 15), "Declination": String(m.dec)], timeout: 30)
+    }
+
+    public func ensureTracking() async throws {
+        if (try? await client.bool(Self.telescope, "tracking")) != true { try await setTracking(true) }
+    }
+
+    /// Index of a filter by name ("Dark", "IR", "LP"), case-insensitive.
+    public func filterIndex(_ name: String) -> Int? {
+        filterNames.firstIndex { $0.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    public func currentFilter() async -> Int? {
+        guard let p = try? await client.int(Self.wheel, "position"), p >= 0 else { return nil }   // -1 = moving
+        return p
+    }
+
+    public func setFilter(_ index: Int) async throws {
+        try await client.put(Self.wheel, "position", ["Position": String(index)], timeout: 60)
+        // The wheel reports -1 while it turns; wait until it's really there before exposing.
+        let start = Date()
+        while Date().timeIntervalSince(start) < 30 {
+            if let p = try? await client.int(Self.wheel, "position"), p == index { return }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        throw AlpacaError.badResponse("filter wheel didn't reach position \(index)")
+    }
+
+    public func setDewHeater(_ on: Bool) async throws {
+        try await client.put(Self.dew, "setswitch", ["Id": "0", "State": on ? "true" : "false"])
+    }
+
+    // MARK: Imaging
+
+    /// Take one exposure and download it. Cancelling aborts the exposure on the camera.
+    public func expose(_ cam: RigCamera, seconds: Double, gain: Int, object: String? = nil, light: Bool = true) async throws -> RigExposure {
+        let d = cam.device
+        if lastGain[cam.rawValue] != gain {
+            try await client.put(d, "gain", ["Gain": String(gain)])
+            lastGain[cam.rawValue] = gain
+        }
+        let start = Date()
+        try await client.put(d, "startexposure", ["Duration": String(seconds), "Light": light ? "true" : "false"])
+        // Read the header data (position, temperature, focus…) while the shutter is open instead of before.
+        async let preStatus = status()
+        do {
+            try await Task.sleep(for: .seconds(max(0, seconds - 0.3)))
+            while try await !client.bool(d, "imageready") {
+                try await Task.sleep(for: .milliseconds(200))
+                if Date().timeIntervalSince(start) > seconds + 120 {
+                    throw AlpacaError.badResponse("exposure never finished")
+                }
+            }
+        } catch {
+            _ = try? await client.put(d, "abortexposure", timeout: 5)
+            throw error
+        }
+        let cfa = try await client.imageBytes(d)
+        let pre = await preStatus
+        var h = FITSHeader()
+        h.setString("CREATOR", "Seestar Studio (Alpaca)")
+        h.setString("TELESCOP", name)
+        h.setString("IMAGETYP", light ? "Light" : "Dark")
+        h.set("EXPTIME", seconds, comment: "Exposure time in seconds")
+        h.set("EXPOSURE", seconds)
+        h.set("GAIN", gain)
+        h.setString("BAYERPAT", Self.bayerPattern)
+        h.set("WIDECAM", cam == .wide ? 1 : 0)
+        h.set("XPIXSZ", cam == .wide ? 1.6 : 2.9)
+        h.set("YPIXSZ", cam == .wide ? 1.6 : 2.9)
+        if cam == .telephoto { h.set("FOCALLEN", 260.0) }
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS"
+        h.setString("DATE-OBS", f.string(from: start))
+        if let t = pre.sensorTemperature { h.set("CCD-TEMP", (t * 10).rounded() / 10) }
+        if let r = pre.ra, let dd = pre.dec { h.set("RA", r); h.set("DEC", dd) }
+        if let s = pre.site { h.set("SITELAT", s.latitude); h.set("SITELONG", s.longitude) }
+        if let fp = pre.focuser { h.set("FOCUSPOS", fp) }
+        if let fn = filterName(pre.filterIndex) { h.setString("FILTER", fn == "IR" ? "IRCUT" : fn) }
+        if let object { h.setString("OBJECT", object) }
+        return RigExposure(cfa: cfa, header: h)
+    }
+}

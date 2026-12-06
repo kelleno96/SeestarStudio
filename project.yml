@@ -21,6 +21,7 @@ targets:
         PRODUCT_NAME: SeestarStudio
         INFOPLIST_KEY_CFBundleDisplayName: Seestar Studio
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.photography
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Seestar Studio finds and controls your Seestar on the local network (ASCOM Alpaca)."
         INFOPLIST_KEY_NSHumanReadableCopyright: "Made for the Seestar"
         GENERATE_INFOPLIST_FILE: YES
         MARKETING_VERSION: "1.0"

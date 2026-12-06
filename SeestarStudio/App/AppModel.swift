@@ -3,7 +3,7 @@ import StudioCore
 import Observation
 
 enum SidebarItem: Hashable {
-    case targets, stacks, atlas, device, activity, target(String)
+    case targets, stacks, atlas, survey, device, live, skyplan, activity, target(String)
 }
 
 @MainActor @Observable
@@ -17,6 +17,8 @@ final class AppModel {
     var scanning = false
     var importer = ImportState()
     var jobs: [StackJob] = []
+    let live = LiveModel()
+    var runner: PlanRunner!
     var showImportSheet = false
     var errorMessage: String? = nil
     var revision = 0          // bump to refresh views that read the library directly
@@ -28,14 +30,28 @@ final class AppModel {
         do { library = try Library(root: root) }
         catch { library = try! Library(root: Library.defaultRoot) }
         refresh()
+        live.horizonURL = library.root.appendingPathComponent("horizon.json")
+        runner = PlanRunner(live: live, library: { [unowned self] in self.library }, onFrame: { [weak self] in self?.refresh() })
+        live.onStop = { [weak self] in self?.runner.stopLeaveOpen() }
         // Testing hook: `-screen atlas|stacks|device|activity|target:<name>`
         if let sc = UserDefaults.standard.string(forKey: "screen") {
             switch sc {
             case "atlas": selection = .atlas
+            case "survey": selection = .survey
             case "stacks": selection = .stacks
             case "device": selection = .device
+            case "live": selection = .live
+            case "skyplan": selection = .skyplan
             case "activity": selection = .activity
             default: if sc.hasPrefix("target:") { selection = .target(String(sc.dropFirst(7))) }
+            }
+        }
+        if UserDefaults.standard.bool(forKey: "liveConnect") { live.connect() }   // testing hook
+        if let only = UserDefaults.standard.string(forKey: "testPlan") {          // testing hook: `-testPlan "M 31"`
+            Task { @MainActor in
+                while live.status?.site == nil { try? await Task.sleep(for: .seconds(1)) }
+                let t = PlanStore.load().filter { only.isEmpty || $0.name == only }
+                runner.startTest(targets: t)
             }
         }
         if UserDefaults.standard.bool(forKey: "noDevice") { return }
@@ -57,6 +73,7 @@ final class AppModel {
     func changeLibrary(to url: URL) {
         do {
             library = try Library(root: url)
+            live.horizonURL = url.appendingPathComponent("horizon.json")
             UserDefaults.standard.set(url.path, forKey: "libraryRoot")
             refresh()
         } catch { errorMessage = error.localizedDescription }

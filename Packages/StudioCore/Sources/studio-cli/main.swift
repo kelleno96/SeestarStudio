@@ -4,6 +4,73 @@ import StudioCore
 let args = CommandLine.arguments
 func t() -> Double { Date().timeIntervalSince1970 }
 
+// `studio-cli live status|expose <tele|wide> <seconds> <gain> <out.fits>` — talk to a Seestar over Alpaca.
+// Read-only apart from taking an exposure; never moves the arm.
+if args.count > 2 && args[1] == "live" {
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        defer { sem.signal() }
+        do {
+            guard let server = await AlpacaDiscovery.discover().first else { print("no Alpaca server found"); return }
+            print("found \(server.host):\(server.port)")
+            let rig = SeestarRig(server: server)
+            try await rig.connect()
+            print("connected: \(rig.name), filters \(rig.filterNames)")
+            let s = await rig.status()
+            print(s)
+            if args[2] == "expose" {
+                let cam: RigCamera = args[3] == "wide" ? .wide : .telephoto
+                let t0 = Date()
+                let e = try await rig.expose(cam, seconds: Double(args[4]) ?? 1, gain: Int(args[5]) ?? 80)
+                let px = e.cfa.data
+                print(String(format: "got %dx%d in %.1fs  min %.4f max %.4f mean %.4f", e.cfa.width, e.cfa.height,
+                             Date().timeIntervalSince(t0), px.min() ?? 0, px.max() ?? 0, px.reduce(0, +) / Float(px.count)))
+                if args.count > 6 { try FITS.write(e.cfa, header: e.header, to: URL(fileURLWithPath: args[6]), depth: .uint16); print("wrote \(args[6])") }
+            }
+            if args[2] == "darks" {   // live darks <sec> <gain> <n> <dir>
+                print("filter before:", await rig.currentFilter() ?? -1)
+                let t0 = Date()
+                let d = try await DarkCapture.capture(rig: rig, exposure: Double(args[3]) ?? 2, gain: Int(args[4]) ?? 200,
+                                                      frames: Int(args[5]) ?? 3, darksDir: URL(fileURLWithPath: args[6])) { p in print("dark \(p.done)/\(p.total)") }
+                print(String(format: "saved %@ (%.1f °C, gain %d) in %.0fs", d.url.path, d.temperature, d.gain ?? -1, Date().timeIntervalSince(t0)))
+                print("filter after:", await rig.currentFilter() ?? -1)
+                let (img, h) = try FITS.read(d.url)
+                let px = img.data
+                print(String(format: "master mean %.1f ADU, max %.0f; IMAGETYP %@", Double(px.reduce(0, +) / Float(px.count)) * 65535, Double(px.max() ?? 0) * 65535, h.string("IMAGETYP") ?? "?"))
+                print("parsed:", DarkInfo.from(d.url).map { "\($0.exposure)s \($0.temperature)C gain \($0.gain ?? -1)" } ?? "nil")
+                exit(0)
+            }
+            await rig.disconnect()
+        } catch { print("error: \(error.localizedDescription)") }
+    }
+    sem.wait()
+    exit(0)
+}
+
+// `studio-cli horizon <out.json> <frame.fits>...` — build a horizon map from wide-camera frames with MNT-ALT/MNT-AZ.
+if args.count > 3 && args[1] == "horizon" {
+    var frames = [HorizonSurvey.Frame]()
+    for path in args[3...] {
+        let (img, h) = try FITS.read(URL(fileURLWithPath: path))
+        guard let alt = h.double("MNT-ALT"), let az = h.double("MNT-AZ"), let exp = h.exposure, let t = h.dateObs else {
+            print("skip \(path): needs MNT-ALT, MNT-AZ, EXPTIME, DATE-OBS"); continue
+        }
+        frames.append(HorizonSurvey.Frame(cfa: img, pointing: AltAz(alt: alt, az: az), exposure: exp, time: t))
+    }
+    for (k, f) in frames.enumerated() {
+        let floor = HorizonSurvey.skyFloor(for: f, among: frames)
+        let m = HorizonSurvey.skyMask(f, floor: floor)
+        print(String(format: "%2d alt %4.0f az %5.0f  exp %.4f  p97 %.2f floor %.2f  clear %3.0f%%", k, f.pointing.alt, f.pointing.az,
+                     f.exposure, f.p97, floor, 100 * Double(m.filter { $0 }.count) / Double(m.count)))
+    }
+    let map = HorizonSurvey.buildMap(frames, site: nil, previous: nil)
+    try map.save(URL(fileURLWithPath: args[2]))
+    let prof = map.horizonProfile()
+    print(String(format: "coverage %.1f%%", map.coverage * 100))
+    print("horizon every 15°:", stride(from: 0, to: 360, by: 15).map { "\($0)°:\(Int(prof[$0].rounded()))" }.joined(separator: " "))
+    exit(0)
+}
+
 if args.count > 1 && args[1] == "match" {
     let dir = URL(fileURLWithPath: args[2])
     let darks = DarkLibrary.scan(URL(fileURLWithPath: args[3]))
@@ -57,6 +124,8 @@ if args.count > 1 && args[1] == "stack" {
     if args.count > 6 { settings.drizzle = Int(args[6]) ?? 1 }
     if ProcessInfo.processInfo.environment["DARKMODE"] == "nearest" { settings.calibration.darkMode = .nearest }
     if ProcessInfo.processInfo.environment["DARKOPT"] == "0" { settings.calibration.optimizeDarkScale = false }
+    if ProcessInfo.processInfo.environment["CENTREREF"] == "0" { settings.centreReferenceOnRotation = false }
+    if let e = ProcessInfo.processInfo.environment["MAXECC"], let v = Double(e) { settings.maxEccentricity = v; settings.hardMaxEccentricity = v }
     let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "fit" }.sorted { $0.lastPathComponent < $1.lastPathComponent }.prefix(limit)
     var lastPhase = ""
@@ -79,6 +148,25 @@ if args.count > 1 && args[1] == "stack" {
     try ImageExport.write(ImageExport.cgImage(rv)!, to: out.deletingPathExtension().appendingPathExtension("rej.jpg"), type: .jpeg)
 }
 
+if args.count > 3 && args[1] == "livestack" {
+    // livestack <dir of .fit> <out.jpg>: run the quick-look live stacker over saved frames
+    let dir = URL(fileURLWithPath: args[2])
+    let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        .filter { $0.pathExtension == "fit" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    let ls = LiveStacker(target: dir.lastPathComponent)
+    for f in files {
+        let (img, h) = try FITS.read(f)
+        let t0 = Date()
+        let r = ls.add(RigExposure(cfa: img, header: h))
+        print(f.lastPathComponent, r, String(format: "%.2fs", Date().timeIntervalSince(t0)))
+    }
+    if let s = ls.snapshot() {
+        try ImageExport.write(ImageExport.cgImage(s.image.downsampled(maxEdge: 1400))!, to: URL(fileURLWithPath: args[3]), type: .jpeg)
+        print("frames \(s.frames) rejected \(s.rejected) seconds \(s.seconds)")
+    }
+    exit(0)
+}
+
 if args.count > 1 && args[1] == "solve" {
     let (img0, h) = try FITS.read(URL(fileURLWithPath: args[2]))
     var hint = h
@@ -90,7 +178,7 @@ if args.count > 1 && args[1] == "solve" {
         for k in ["CRVAL1","CRVAL2","CD1_1","CTYPE1"] { hint.remove(k) }
     }
     do {
-        let s = try PlateSolver.solve(img, hint: hint)
+        let s = try PlateSolver.solve(img, hint: hint, searchRadius: Double(ProcessInfo.processInfo.environment["SOLVE_RADIUS"] ?? "") ?? 2.5)
         print(String(format: "solved in %.2fs: %d stars rms %.2f\" scale %.3f rot %.2f", Date().timeIntervalSince(t0), s.matchedStars, s.rmsArcsec, s.pixelScale, s.rotation), s.center)
         if let truth = WCS(header: h) {
             var worst = 0.0
@@ -138,8 +226,9 @@ if args.count > 1 && args[1] == "combine" {
     print(c.alignment, String(format: "%.2fs", Date().timeIntervalSince(t0)))
     for m in CombineMode.allCases {
         var o = CombineOptions(); o.mode = m
+        if let v = ProcessInfo.processInfo.environment["STRENGTH"].flatMap(Double.init) { o.strength = Float(v) }
         let img = c.combine(o)
-        let out = URL(fileURLWithPath: args[4] + "_\(m == .haRGB ? "hargb" : m == .lpLuminance ? "lum" : "hoo").jpg")
+        let out = URL(fileURLWithPath: args[4] + "_\(m == .haRGB ? "hargb" : m == .lpLuminance ? "lum" : m == .lpRed ? "lpred" : "hoo").jpg")
         try ImageExport.write(ImageExport.cgImage(Stretch.auto(img.downsampled(maxEdge: 900), linked: true))!, to: out, type: .jpeg)
     }
     print("ok")
