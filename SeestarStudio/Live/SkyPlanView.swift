@@ -244,9 +244,9 @@ enum PlanStore {
 
 struct AllSkyChart: View {
     enum Paint: Hashable { case off, clear, blocked }
-    static let clearColor = Color(red: 0.16, green: 0.30, blue: 0.48)
-    static let blockedColor = Color(red: 0.45, green: 0.20, blue: 0.16)
-    static let unknownColor = Color(white: 0.22)
+    static var clearColor: Color { Color(red: Theme.palette.chartClear.0, green: Theme.palette.chartClear.1, blue: Theme.palette.chartClear.2) }
+    static var blockedColor: Color { Color(red: Theme.palette.chartBlocked.0, green: Theme.palette.chartBlocked.1, blue: Theme.palette.chartBlocked.2) }
+    static var unknownColor: Color { Color(red: Theme.palette.chartUnknown.0, green: Theme.palette.chartUnknown.1, blue: Theme.palette.chartUnknown.2) }
 
     let map: HorizonMap?
     let plan: NightPlan?
@@ -460,13 +460,16 @@ struct AllSkyChart: View {
 
     func render() async {
         guard let map else { image = nil; return }
-        image = await Task.detached(priority: .userInitiated) { Self.renderImage(map, size: 900) }.value
+        let p = Theme.palette
+        image = await Task.detached(priority: .userInitiated) {
+            Self.renderImage(map, size: 900, clear: p.chartClear, blocked: p.chartBlocked, unknown: p.chartUnknown)
+        }.value
     }
 
-    nonisolated static func renderImage(_ map: HorizonMap, size N: Int) -> CGImage? {
+    nonisolated static func renderImage(_ map: HorizonMap, size N: Int,
+                                        clear: RGB, blocked: RGB, unknown: RGB) -> CGImage? {
         var px = [UInt8](repeating: 0, count: N * N * 4)
         let R = Double(N) / 2, c = CGPoint(x: R, y: R)
-        let clear: (Double, Double, Double) = (0.16, 0.30, 0.48), blocked: (Double, Double, Double) = (0.45, 0.20, 0.16)
         for y in 0..<N {
             for x in 0..<N {
                 let h = altAz(CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5), c: c, R: R)
@@ -477,7 +480,7 @@ struct AllSkyChart: View {
                     px[i + 1] = UInt8(255 * (v * clear.1 + (1 - v) * blocked.1))
                     px[i + 2] = UInt8(255 * (v * clear.2 + (1 - v) * blocked.2))
                 } else {
-                    px[i] = 56; px[i + 1] = 56; px[i + 2] = 56
+                    px[i] = UInt8(255 * unknown.0); px[i + 1] = UInt8(255 * unknown.1); px[i + 2] = UInt8(255 * unknown.2)
                 }
                 px[i + 3] = 255
             }

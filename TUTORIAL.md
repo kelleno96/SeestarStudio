@@ -138,6 +138,10 @@ else the next day.
 
 ## Tips & troubleshooting
 
+- **Imaging at the scope?** Settings → Appearance → *Night vision* turns the whole app pure
+  black-and-red, easy on dark-adapted eyes. (Photographs — thumbnails, the DSS sky survey — stay
+  photographic.)
+
 - **Clouds mid-run don't stop it.** A failed centre or a blank frame is logged and skipped; the plan
   re-checks on later frames.
 - **"Frame came back blank"** usually means the camera hadn't finished streaming the previous read;

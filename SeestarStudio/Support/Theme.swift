@@ -2,24 +2,102 @@ import SwiftUI
 import AppKit
 import StudioCore
 
+/// One complete look. `Theme` exposes the palette in use; Settings switches between them.
+typealias RGB = (Double, Double, Double)
+
+struct ThemePalette: Identifiable {
+    let id: String
+    let label: String
+    var bg, panel, card, stroke, accent, warm, good, bad, muted, faint: Color
+    /// Card corners: soft and modern for Studio, near-square for the retro palette.
+    var cornerRadius: CGFloat
+    /// All-sky chart map colours (background render and legend).
+    var chartClear, chartBlocked, chartUnknown: RGB
+
+    static let studio = ThemePalette(
+        id: "studio", label: "Studio",
+        bg: Color(red: 0.035, green: 0.045, blue: 0.07),
+        panel: Color(red: 0.07, green: 0.085, blue: 0.12),
+        card: Color(red: 0.09, green: 0.105, blue: 0.145),
+        stroke: .white.opacity(0.08),
+        accent: Color(red: 0.36, green: 0.78, blue: 0.95),
+        warm: Color(red: 1.0, green: 0.55, blue: 0.42),
+        good: Color(red: 0.42, green: 0.85, blue: 0.55),
+        bad: Color(red: 1.0, green: 0.42, blue: 0.42),
+        muted: .white.opacity(0.55),
+        faint: .white.opacity(0.35),
+        cornerRadius: 14,
+        chartClear: (0.16, 0.30, 0.48), chartBlocked: (0.45, 0.20, 0.16), chartUnknown: (0.22, 0.22, 0.22))
+
+    /// Night vision: pure black, red only, square corners — kind to eyes adapted to the dark.
+    /// good/bad are told apart by brightness, as on any red-only display.
+    static let night = ThemePalette(
+        id: "night", label: "Night vision",
+        bg: .black,
+        panel: Color(red: 0.05, green: 0.0, blue: 0.0),
+        card: Color(red: 0.09, green: 0.005, blue: 0.005),
+        stroke: .red.opacity(0.22),
+        accent: Color(red: 0.95, green: 0.15, blue: 0.15),
+        warm: Color(red: 1.0, green: 0.35, blue: 0.22),
+        good: Color(red: 1.0, green: 0.45, blue: 0.38),
+        bad: Color(red: 0.62, green: 0.05, blue: 0.05),
+        muted: .red.opacity(0.6),
+        faint: .red.opacity(0.38),
+        cornerRadius: 3,
+        chartClear: (0.30, 0.05, 0.05), chartBlocked: (0.08, 0.0, 0.0), chartUnknown: (0.16, 0.09, 0.09))
+
+    static let all: [ThemePalette] = [.studio, .night]
+}
+
+// Palettes are immutable constants; identity is the whole story.
+extension ThemePalette: Hashable {
+    static func == (l: ThemePalette, r: ThemePalette) -> Bool { l.id == r.id }
+    func hash(into h: inout Hasher) { h.combine(id) }
+}
+
+@MainActor @Observable
+final class ThemeStore {
+    static let shared = ThemeStore()
+    var palette: ThemePalette
+    private init() {
+        palette = ThemePalette.all.first { $0.id == UserDefaults.standard.string(forKey: "uiTheme") } ?? .studio
+    }
+    func select(_ p: ThemePalette) {
+        palette = p
+        UserDefaults.standard.set(p.id, forKey: "uiTheme")
+    }
+}
+
+@MainActor
 enum Theme {
-    static let bg = Color(red: 0.035, green: 0.045, blue: 0.07)
-    static let panel = Color(red: 0.07, green: 0.085, blue: 0.12)
-    static let card = Color(red: 0.09, green: 0.105, blue: 0.145)
-    static let stroke = Color.white.opacity(0.08)
-    static let accent = Color(red: 0.36, green: 0.78, blue: 0.95)
-    static let warm = Color(red: 1.0, green: 0.55, blue: 0.42)
-    static let good = Color(red: 0.42, green: 0.85, blue: 0.55)
-    static let bad = Color(red: 1.0, green: 0.42, blue: 0.42)
-    static let muted = Color.white.opacity(0.55)
-    static let faint = Color.white.opacity(0.35)
+    static var palette: ThemePalette { ThemeStore.shared.palette }
+    static var bg: Color { palette.bg }
+    static var panel: Color { palette.panel }
+    static var card: Color { palette.card }
+    static var stroke: Color { palette.stroke }
+    static var accent: Color { palette.accent }
+    static var warm: Color { palette.warm }
+    static var good: Color { palette.good }
+    static var bad: Color { palette.bad }
+    static var muted: Color { palette.muted }
+    static var faint: Color { palette.faint }
+    static var cornerRadius: CGFloat { palette.cornerRadius }
+}
+
+/// Rebuilds its content when the theme changes. Every view reads `Theme` directly, which SwiftUI
+/// can't track, so a new identity is the honest way to pick up the new palette; app state lives
+/// in the environment and survives the rebuild.
+struct ThemeHost<Content: View>: View {
+    @State private var store = ThemeStore.shared
+    @ViewBuilder var content: Content
+    var body: some View { content.id(store.palette.id) }
 }
 
 extension View {
     func card(padding: CGFloat = 14) -> some View {
         self.padding(padding)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.stroke))
+            .background(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous).fill(Theme.card))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous).stroke(Theme.stroke))
     }
 }
 

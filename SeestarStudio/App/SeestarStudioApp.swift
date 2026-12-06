@@ -7,10 +7,12 @@ struct SeestarStudioApp: App {
 
     var body: some Scene {
         WindowGroup("Seestar Studio", id: "main") {
-            ContentView()
-                .environment(model)
-                .preferredColorScheme(.dark)
-                .frame(minWidth: 1100, minHeight: 720)
+            ThemeHost {
+                ContentView()
+                    .environment(model)
+                    .preferredColorScheme(.dark)
+                    .frame(minWidth: 1100, minHeight: 720)
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
@@ -24,28 +26,43 @@ struct SeestarStudioApp: App {
         }
 
         WindowGroup("Studio", id: "studio", for: String.self) { $stackID in
-            if let id = stackID, let stack = model.stacks.first(where: { $0.id == id }) {
-                StudioView(stack: stack)
-                    .environment(model)
-                    .preferredColorScheme(.dark)
-                    .frame(minWidth: 1100, minHeight: 700)
-            } else {
-                EmptyState(icon: "photo", title: "Stack not found", message: "It may have been deleted.")
-                    .preferredColorScheme(.dark)
+            ThemeHost {
+                if let id = stackID, let stack = model.stacks.first(where: { $0.id == id }) {
+                    StudioView(stack: stack)
+                        .environment(model)
+                        .preferredColorScheme(.dark)
+                        .frame(minWidth: 1100, minHeight: 700)
+                } else {
+                    EmptyState(icon: "photo", title: "Stack not found", message: "It may have been deleted.")
+                        .preferredColorScheme(.dark)
+                }
             }
         }
         .windowStyle(.hiddenTitleBar)
 
         Settings {
-            SettingsView().environment(model).preferredColorScheme(.dark)
+            ThemeHost {
+                SettingsView().environment(model).preferredColorScheme(.dark)
+            }
         }
     }
 }
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @State private var store = ThemeStore.shared
     var body: some View {
         Form {
+            Section("Appearance") {
+                Picker("Theme", selection: Binding(get: { store.palette }, set: { store.select($0) })) {
+                    ForEach(ThemePalette.all, id: \.id) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Text(store.palette.id == "night"
+                     ? "Pure black and red — easy on eyes adapted to the dark."
+                     : "The usual look.")
+                    .font(.caption).foregroundStyle(Theme.muted)
+            }
             Section("Library") {
                 LabeledContent("Location") {
                     Text(model.library.root.path).textSelection(.enabled).foregroundStyle(Theme.muted)
