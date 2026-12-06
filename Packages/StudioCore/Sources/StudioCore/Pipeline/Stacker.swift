@@ -6,7 +6,9 @@ public struct StackSettings: Codable, Hashable, Sendable {
     public var autoRejectFrames = true
     public var fwhmSigma: Double = 2.5          // reject frames with FWHM > median + k·σ
     public var minStarFraction: Double = 0.5    // reject frames with fewer stars than this × median
-    public var maxEccentricity: Double = 0.75   // trailing / wind
+    public var maxEccentricity: Double = 0.75   // trailing / wind: only frames worse than this AND clearly worse than the night's typical
+    public var hardMaxEccentricity: Double = 0.9    // …always rejected above this
+    public var centreReferenceOnRotation = true // align to a frame from the middle of the field-rotation range (alt-az)
     public var backgroundSigma: Double = 5      // clouds / dawn
     public var weighting = true
     public var drizzle: Int = 1                 // 1 = off, 2 = 2× Bayer drizzle
@@ -130,11 +132,12 @@ public final class Stacker: @unchecked Sendable {
         var darkInfo: DarkInfo? = nil
         var md: MasterDark? = nil
         let exp = h.exposure ?? 10, temp = h.temperature ?? 20
+        let darks = DarkLibrary.matching(gain: h.gain.map { Int($0.rounded()) }, in: f.darks)   // never mix gains
         if settings.calibration.useDarks && settings.calibration.darkMode == .modeled,
-           let model = darkModel(f.darks), model.covers(exposure: exp) {
+           let model = darkModel(darks), model.covers(exposure: exp) {
             md = model.master(exposure: exp, temperature: temp)
             darkInfo = md?.info
-        } else if settings.calibration.useDarks, let d = DarkLibrary.best(for: exp, temperature: temp, in: f.darks) {
+        } else if settings.calibration.useDarks, let d = DarkLibrary.best(for: exp, temperature: temp, in: darks) {
             darkInfo = d; md = masterDark(d)
         }
         if raw.channels == 3 {   // already colour (rare: Seestar stacks)
@@ -209,12 +212,16 @@ public final class Stacker: @unchecked Sendable {
                 let (fm, fs) = ms { $0.fwhm }
                 let (sm, _) = ms { Double($0.starCount) }
                 let (bm, bs) = ms { $0.background }
+                let (em, es) = ms { $0.eccentricity }
+                // Alt-az field rotation smears stars a little in every sub, so judge shape against the night's
+                // typical shape rather than a fixed number; only clear outliers (wind, a bump) go.
+                let eLimit = max(settings.maxEccentricity, min(settings.hardMaxEccentricity, em + max(0.05, 2.5 * es)))
                 for i in measured {
                     let m = reps[i].metrics!
                     if m.starCount < 12 { reps[i].accepted = false; reps[i].reason = "Too few stars (\(m.starCount))" }
                     else if m.fwhm > fm + settings.fwhmSigma * fs && m.fwhm > fm * 1.15 { reps[i].accepted = false; reps[i].reason = String(format: "Blurry: FWHM %.2f px vs median %.2f", m.fwhm, fm) }
                     else if Double(m.starCount) < settings.minStarFraction * sm { reps[i].accepted = false; reps[i].reason = "Few stars (\(m.starCount) vs median \(Int(sm))) — clouds or haze?" }
-                    else if m.eccentricity > settings.maxEccentricity { reps[i].accepted = false; reps[i].reason = String(format: "Elongated stars (e = %.2f) — wind or tracking", m.eccentricity) }
+                    else if m.eccentricity > eLimit { reps[i].accepted = false; reps[i].reason = String(format: "Elongated stars (e = %.2f vs typical %.2f) — wind or tracking", m.eccentricity, em) }
                     else if m.background > bm + settings.backgroundSigma * bs && m.background > bm * 1.3 { reps[i].accepted = false; reps[i].reason = "Bright sky — clouds, moon or dawn" }
                 }
             } else {
@@ -226,8 +233,8 @@ public final class Stacker: @unchecked Sendable {
         let candidates = reps.indices.filter { reps[$0].accepted && analyses[$0] != nil }
         guard candidates.count >= 1 else { throw StackError.tooFewAccepted(0) }
         func score(_ m: FrameMetrics) -> Double { Double(m.starCount) * m.snr / max(1, m.fwhm * m.fwhm) / max(0.2, 1 - m.eccentricity) }
-        let refIdx = candidates.max { score(reps[$0].metrics!) < score(reps[$1].metrics!) }!
-        let ref = analyses[refIdx]!
+        var refIdx = candidates.max { score(reps[$0].metrics!) < score(reps[$1].metrics!) }!
+        var ref = analyses[refIdx]!
         guard ref.stars.count >= 8 else { throw StackError.referenceFailed }
         let refPts = ref.stars.map { ($0.x, $0.y) }
 
@@ -257,6 +264,31 @@ public final class Stacker: @unchecked Sendable {
         try cancel.check()
         let accepted = reps.indices.filter { reps[$0].accepted && reps[$0].transform != nil }
         guard accepted.count >= 2 else { throw StackError.tooFewAccepted(accepted.count) }
+
+        // Alt-az field rotation: re-reference to a frame from the middle of the rotation range, so the frames
+        // turn at most half the range either way and the area they all share (the final crop) is as big as it gets.
+        if settings.centreReferenceOnRotation {
+            let rots = accepted.map { reps[$0].transform!.rotationDegrees }.sorted()
+            let spread = rots.last! - rots.first!
+            if spread > 4 {
+                let mid = (rots.first! + rots.last!) / 2
+                let tol = max(1.5, spread * 0.06)
+                let near = accepted.filter { abs(reps[$0].transform!.rotationDegrees - mid) <= tol && analyses[$0] != nil }
+                let pool = near.isEmpty ? [accepted.min { abs(reps[$0].transform!.rotationDegrees - mid) < abs(reps[$1].transform!.rotationDegrees - mid) }!] : near
+                let k = pool.max { score(reps[$0].metrics!) < score(reps[$1].metrics!) }!
+                if k != refIdx, let newRef = analyses[k], newRef.stars.count >= 8 {
+                    let back = reps[k].transform!.inverse          // old reference → frame k
+                    let sk = reps[k].photometricScale ?? 1
+                    for i in accepted {
+                        let t = back.compose(reps[i].transform!)
+                        reps[i].transform = t; reps[i].rotation = t.rotationDegrees
+                        reps[i].photometricScale = (reps[i].photometricScale ?? 1) / sk
+                    }
+                    reps[k].transform = .identity; reps[k].rotation = 0; reps[k].photometricScale = 1
+                    refIdx = k; ref = newRef
+                }
+            }
+        }
 
         // Normalisation & weights.
         let refBg = ref.background

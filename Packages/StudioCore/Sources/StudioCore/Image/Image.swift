@@ -181,6 +181,12 @@ public func parallelRows(_ count: Int, _ body: (Int) -> Void) {
 // MARK: - Robust statistics
 
 public enum Stats {
+    /// q-quantile (0…1) of a sample, by sorting a copy.
+    public static func percentile(_ v: [Float], _ q: Double) -> Float {
+        if v.isEmpty { return 0 }
+        let s = v.sorted()
+        return s[min(s.count - 1, max(0, Int(Double(s.count - 1) * q)))]
+    }
     /// Median of a sample (copies + partially sorts).
     public static func median(_ v: [Float]) -> Float {
         if v.isEmpty { return 0 }

@@ -5,10 +5,15 @@ public struct DarkInfo: Codable, Hashable, Sendable, Identifiable {
     public var exposure: Double
     public var temperature: Double
     public var date: Date?
+    /// Camera gain the dark was taken at. Darks only calibrate lights of the same gain. Seestar's own darks
+    /// are gain 200, which is also what we assume when a file doesn't say.
+    public var gain: Int?
     public var id: URL { url }
+    public static let defaultGain = 200
+    public var effectiveGain: Int { gain ?? Self.defaultGain }
 
-    public init(url: URL, exposure: Double, temperature: Double, date: Date?) {
-        self.url = url; self.exposure = exposure; self.temperature = temperature; self.date = date
+    public init(url: URL, exposure: Double, temperature: Double, date: Date?, gain: Int? = nil) {
+        self.url = url; self.exposure = exposure; self.temperature = temperature; self.date = date; self.gain = gain
     }
 
     /// Parse "MasterDark_5_10.0s_17.0C_20261107-222736.fit"; falls back to the header.
@@ -20,11 +25,11 @@ public struct DarkInfo: Codable, Hashable, Sendable, Identifiable {
             if p.hasSuffix("s"), let v = Double(p.dropLast()) { exp = v }
             if p.hasSuffix("C"), let v = Double(p.dropLast()) { temp = v }
         }
-        if exp == nil || temp == nil, let h = try? FITS.readHeader(url) {
-            exp = exp ?? h.exposure; temp = temp ?? h.temperature
-        }
+        let h = try? FITS.readHeader(url)
+        exp = exp ?? h?.exposure; temp = temp ?? h?.temperature
         guard let e = exp else { return nil }
-        return DarkInfo(url: url, exposure: e, temperature: temp ?? 20, date: SeestarNames.date(fromName: name))
+        return DarkInfo(url: url, exposure: e, temperature: temp ?? 20, date: SeestarNames.date(fromName: name),
+                        gain: h?.gain.map { Int($0.rounded()) })
     }
 }
 
@@ -39,6 +44,20 @@ public enum DarkLibrary {
     }
 
     /// Choose the best dark: exact exposure preferred, then closest temperature.
+    /// Only darks taken at the light's gain are usable.
+    public static func matching(gain: Int?, in darks: [DarkInfo]) -> [DarkInfo] {
+        let g = gain ?? DarkInfo.defaultGain
+        return darks.filter { $0.effectiveGain == g }
+    }
+
+    /// Would new darks help? True when nothing at this gain exists yet, or the sensor is more than `margin`
+    /// degrees outside the temperature range the existing darks (at this gain) cover.
+    public static func needsDarks(temperature: Double, gain: Int, in darks: [DarkInfo], margin: Double = 1) -> Bool {
+        let same = matching(gain: gain, in: darks)
+        guard let lo = same.map(\.temperature).min(), let hi = same.map(\.temperature).max() else { return true }
+        return temperature < lo - margin || temperature > hi + margin
+    }
+
     public static func best(for exposure: Double, temperature: Double, in darks: [DarkInfo]) -> DarkInfo? {
         darks.min { a, b in cost(a, exposure, temperature) < cost(b, exposure, temperature) }
     }

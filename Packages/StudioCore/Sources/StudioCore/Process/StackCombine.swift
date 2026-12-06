@@ -4,6 +4,7 @@ public enum CombineMode: String, Codable, CaseIterable, Sendable, Identifiable {
     case haRGB = "Ha-boosted RGB"
     case lpLuminance = "LP as luminance"
     case bicolor = "Bicolor (HOO) from LP"
+    case lpRed = "LP red + IR-cut green & blue"
     public var id: String { rawValue }
 
     public var explanation: String {
@@ -11,6 +12,7 @@ public enum CombineMode: String, Codable, CaseIterable, Sendable, Identifiable {
         case .haRGB: return "Keeps the natural colour and stars of the IR-cut stack, and adds the hydrogen-alpha nebula signal from the LP stack's red channel wherever it is brighter."
         case .lpLuminance: return "Uses the LP stack's clean nebula brightness as the detail layer and the IR-cut stack for colour."
         case .bicolor: return "False-colour narrowband from the LP stack alone: hydrogen-alpha → red, oxygen-III → teal."
+        case .lpRed: return "Red comes from the LP stack (hydrogen-alpha nebula, low light pollution); green and blue come from the IR-cut stack. Strength blends from the IR-cut red (0) to all LP (1)."
         }
     }
 }
@@ -115,6 +117,7 @@ public final class StackCombiner: @unchecked Sendable {
         case .bicolor: return bicolor(o)
         case .haRGB: return haRGB(o)
         case .lpLuminance: return lpLuminance(o)
+        case .lpRed: return lpRed(o)
         }
     }
 
@@ -135,6 +138,51 @@ public final class StackCombiner: @unchecked Sendable {
             out.data[i] = r + add
             // A little into blue keeps Ha regions pinkish-red rather than pure red (Hβ is ~1/3 of Hα).
             out.data[2 * n + i] = base.data[2 * n + i] + add * 0.12
+        }
+        return out
+    }
+
+    /// Red channel from LP, G and B from IR-cut. The LP red keeps its fine structure (nebula detail, low light
+    /// pollution) but takes its broad background level from the IR-cut red — otherwise the dark sky goes teal
+    /// wherever LP red runs a touch darker — and the swap fades in near the edge of the LP coverage (no seams).
+    func lpRed(_ o: CombineOptions) -> Image {
+        let n = base.planeSize, w = base.width, h = base.height
+        var out = base
+        let covered: (Int) -> Bool = { self.overlay.data[$0].isFinite }
+        let (rm, rh) = StackCombiner.levels(base.data[0..<n], mask: covered)
+        let (hm, hh) = StackCombiner.levels(overlay.data[0..<n])
+        let scale = (rh - rm) / max(1e-6, hh - hm)
+        let k = min(1, max(0, o.strength))
+
+        // Low-resolution map of (IR red − scaled LP red), and of coverage, smoothed heavily.
+        let f = 8, sw = max(1, w / f), sh = max(1, h / f)
+        var diff = [Float](repeating: 0, count: sw * sh), wt = [Float](repeating: 0, count: sw * sh)
+        for y in 0..<h {
+            let sy = min(sh - 1, y / f)
+            for x in 0..<w {
+                let i = y * w + x, ha = overlay.data[i]
+                guard ha.isFinite else { continue }
+                let j = sy * sw + min(sw - 1, x / f)
+                diff[j] += base.data[i] - ((ha - hm) * scale + rm); wt[j] += 1
+            }
+        }
+        let cell = Float(f * f)
+        for j in 0..<diff.count { wt[j] /= cell; diff[j] = wt[j] > 0 ? diff[j] / (wt[j] * cell) * wt[j] : 0 }
+        let sigma = Float(max(4, min(sw, sh) / 12))
+        let bd = GPU.shared.gaussianBlur(Image(width: sw, height: sh, channels: 1, data: diff), sigma: sigma)
+        let bw = GPU.shared.gaussianBlur(Image(width: sw, height: sh, channels: 1, data: wt), sigma: sigma)
+        var offset = [Float](repeating: 0, count: sw * sh), feather = [Float](repeating: 0, count: sw * sh)
+        for j in 0..<offset.count {
+            offset[j] = bw.data[j] > 1e-3 ? bd.data[j] / bw.data[j] : 0
+            feather[j] = min(1, max(0, (bw.data[j] - 0.5) * 2.5))    // 0 at the LP edge, 1 well inside
+        }
+        let off = Image(width: sw, height: sh, channels: 1, data: offset).resizedBilinear(width: w, height: h)
+        let fe = Image(width: sw, height: sh, channels: 1, data: feather).resizedBilinear(width: w, height: h)
+        for i in 0..<n {
+            let ha = overlay.data[i]
+            guard ha.isFinite else { continue }
+            let lp = (ha - hm) * scale + rm + off.data[i]
+            out.data[i] = base.data[i] + (lp - base.data[i]) * k * fe.data[i]
         }
         return out
     }
