@@ -48,6 +48,23 @@ struct SkyPlanView: View {
                     }
                     .frame(minWidth: 300, maxWidth: .infinity)
                 }
+                if let pano = live.panorama {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Panorama").font(.headline)
+                            Spacer()
+                            Text(paint == .off ? "Pick Paint clear / Paint blocked to fix the map right on the picture."
+                                               : "Drag over the picture to paint. Painted areas survive re-mapping.")
+                                .font(.caption).foregroundStyle(Theme.muted)
+                        }
+                        SkyPanoramaEditor(image: pano, map: live.horizon, paint: paint, hover: $hover) { edited in
+                            live.horizon = edited
+                        } onPaintEnded: {
+                            live.saveHorizon()
+                        }
+                    }
+                    .card()
+                }
                 RunPlanCard(plan: plan, targets: targets)
                 if let plan = model.runner.isActive ? model.runner.plan : plan {
                     TimelineCard(plan: plan, targets: targets, time: $time, selected: $selected)
@@ -132,8 +149,9 @@ struct SkyPlanView: View {
                         .font(.caption).foregroundStyle(Theme.muted)
                 }
             }
-            Text("The scope sweeps the whole sky with its wide-angle camera (≈26 frames, 10–15 min) and marks trees, poles and the house. Best in twilight, when the sky is bright and everything else is a silhouette.")
+            Text("The scope sweeps the whole sky with its wide-angle camera (26 frames, about 5 minutes), stitches a panorama and marks trees, poles and the house. Works from twilight into the night.")
                 .font(.callout).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            modelSection
             if live.surveying, let p = live.surveyProgress {
                 ProgressView(value: Double(p.index), total: Double(max(1, p.total)))
                 Text(p.message).font(.caption).foregroundStyle(Theme.muted)
@@ -141,9 +159,16 @@ struct SkyPlanView: View {
             if live.surveying {
                 Button("Stop survey", role: .destructive) { live.stopSurvey() }
             } else {
-                Button { live.startSurvey() } label: { Label(live.horizon == nil ? "Map my sky" : "Re-map my sky", systemImage: "camera.metering.matrix") }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!live.isConnected || live.busy != nil)
+                HStack {
+                    Button { live.startSurvey() } label: { Label(live.horizon == nil ? "Map my sky" : "Re-map my sky", systemImage: "camera.metering.matrix") }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!live.isConnected || live.busy != nil)
+                    if live.modelInstalled, live.lastSurveyFrames != nil {
+                        Button("Rebuild from last sweep") { live.rebuildFromLastSurvey() }
+                            .help("Re-stitch and re-recognise the last sweep's saved frames. Doesn't move the arm.")
+                            .disabled(live.busy != nil)
+                    }
+                }
             }
             Picker("Edit", selection: $paint) {
                 Text("View").tag(AllSkyChart.Paint.off)
@@ -162,6 +187,29 @@ struct SkyPlanView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
+    }
+
+    /// Sky recognition: NVIDIA's SegFormer, downloaded on first use (it isn't ours to ship).
+    @ViewBuilder var modelSection: some View {
+        let live = model.live
+        if !live.modelInstalled {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Sky recognition").font(.subheadline.weight(.semibold))
+                Text("Recognises trees, roofs, walls and fences in the stitched panorama — needed at night, when lit walls are as bright as the sky. Uses NVIDIA's SegFormer-B2 model (≈110 MB, downloaded once from Hugging Face), which NVIDIA licenses for non-commercial use only.")
+                    .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    if let f = live.modelDownload {
+                        ProgressView(value: f).frame(width: 160)
+                        Text("\(Int(f * 100))%").font(.caption).monospacedDigit().foregroundStyle(Theme.muted)
+                    } else {
+                        Button("Download model") { live.downloadSkyModel() }
+                    }
+                    Link("License", destination: SkyModel.licenseURL).font(.caption)
+                }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.panel))
+        }
     }
 
     // MARK: Targets
@@ -446,15 +494,7 @@ struct AllSkyChart: View {
         guard paint != .off, var m = map else { return }
         let h = Self.altAz(p, c: c, R: R)
         guard h.alt >= 0 else { return }
-        let brush = 2.0
-        for da in stride(from: -brush, through: brush, by: m.resolution) {
-            let alt = h.alt + da
-            guard alt >= 0, alt < 90 else { continue }
-            let span = brush / max(0.05, cos(alt * .pi / 180))
-            for dz in stride(from: -span, through: span, by: m.resolution) where (da * da + pow(dz * cos(alt * .pi / 180), 2)) <= brush * brush {
-                m.set(alt: alt, az: h.az + dz, clear: paint == .clear ? 1 : 0, manual: true)
-            }
-        }
+        m.paint(alt: h.alt, az: h.az, radius: 2, clear: paint == .clear)
         onEdit(m)
     }
 
@@ -798,5 +838,128 @@ private struct SelectedTargetInfo: View {
         }
         .padding(12)
         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+// MARK: Panorama
+
+/// The last sweep stitched into one picture (azimuth across, altitude up), with the sky map laid over it.
+/// Painting here edits the same map as the all-sky chart, but you can see exactly which branch you're on.
+struct SkyPanoramaEditor: View {
+    let image: CGImage
+    let map: HorizonMap?
+    let paint: AllSkyChart.Paint
+    @Binding var hover: AltAz?
+    var onEdit: (HorizonMap) -> Void
+    var onPaintEnded: () -> Void
+
+    @State private var overlay: CGImage?
+    @State private var showOverlay = true
+    @State private var brush = 1.5
+
+    static let aspect = CGFloat(SkyPanorama.width) / CGFloat(SkyPanorama.height)
+    var night: Bool { Theme.palette.id == "night" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            GeometryReader { geo in
+                let W = geo.size.width, H = geo.size.height
+                ZStack(alignment: .topLeading) {
+                    Image(decorative: image, scale: 1).resizable()
+                        .grayscale(night ? 1 : 0).colorMultiply(night ? Color(red: 1, green: 0.2, blue: 0.2) : .white)
+                        .frame(width: W, height: H)
+                    if showOverlay, let overlay {
+                        // The map spans altitude 90…0°, the top 90 % of the picture (which reaches down to −10°).
+                        Image(decorative: overlay, scale: 1).resizable().interpolation(.none)
+                            .frame(width: W, height: H * CGFloat(90 / (SkyPanorama.altMax - SkyPanorama.altMin)))
+                    }
+                    Canvas { ctx, size in grid(ctx, size) }.allowsHitTesting(false)
+                }
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { g in paintAt(g.location, W, H) }
+                    .onEnded { _ in if paint != .off { onPaintEnded() } })
+                .onContinuousHover { phase in
+                    if case .active(let p) = phase { hover = Self.altAz(p, W, H) } else { hover = nil }
+                }
+            }
+            .aspectRatio(Self.aspect, contentMode: .fit)
+            HStack(spacing: 16) {
+                Toggle("Show map", isOn: $showOverlay).toggleStyle(.checkbox)
+                if paint != .off {
+                    HStack(spacing: 6) {
+                        Text("Brush").foregroundStyle(Theme.muted)
+                        Slider(value: $brush, in: 0.5...5).frame(width: 120)
+                        Text(String(format: "%.1f°", brush)).monospacedDigit().foregroundStyle(Theme.muted)
+                    }
+                }
+                Spacer()
+                if let hover {
+                    Text(String(format: "alt %.1f°  az %.1f° %@", hover.alt, hover.az, Astro.compass(hover.az)))
+                        .monospacedDigit().foregroundStyle(Theme.muted)
+                }
+            }
+            .font(.caption)
+        }
+        .task(id: [map?.cells.hashValue ?? 0, night ? 1 : 0]) { await renderOverlay() }
+    }
+
+    static func altAz(_ p: CGPoint, _ W: Double, _ H: Double) -> AltAz {
+        AltAz(alt: SkyPanorama.altMax - p.y / H * (SkyPanorama.altMax - SkyPanorama.altMin), az: Astro.norm360(p.x / W * 360))
+    }
+
+    func paintAt(_ p: CGPoint, _ W: Double, _ H: Double) {
+        guard paint != .off, var m = map else { return }
+        let h = Self.altAz(p, W, H)
+        guard h.alt >= 0 else { return }
+        m.paint(alt: h.alt, az: h.az, radius: brush, clear: paint == .clear)
+        onEdit(m)
+    }
+
+    func grid(_ ctx: GraphicsContext, _ size: CGSize) {
+        let span = SkyPanorama.altMax - SkyPanorama.altMin
+        let line = night ? Color.red.opacity(0.35) : Color.white.opacity(0.25)
+        let text = night ? Color.red.opacity(0.8) : Color.white.opacity(0.8)
+        for alt in [0.0, 30, 60] {
+            let y = (SkyPanorama.altMax - alt) / span * size.height
+            var p = Path(); p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: size.width, y: y))
+            ctx.stroke(p, with: .color(line), style: StrokeStyle(lineWidth: alt == 0 ? 1 : 0.5, dash: alt == 0 ? [] : [4, 4]))
+            ctx.draw(Text("\(Int(alt))°").font(.caption2).foregroundStyle(text), at: CGPoint(x: 4, y: y - 7), anchor: .leading)
+        }
+        for (az, name) in [(0.0, "N"), (90, "E"), (180, "S"), (270, "W")] {
+            let x = az / 360 * size.width
+            ctx.draw(Text(name).font(.caption.weight(.semibold)).foregroundStyle(text), at: CGPoint(x: x + 4, y: 4), anchor: .topLeading)
+        }
+    }
+
+    func renderOverlay() async {
+        guard let map else { overlay = nil; return }
+        let night = self.night
+        overlay = await Task.detached(priority: .userInitiated) { Self.overlayImage(map, night: night) }.value
+    }
+
+    /// One pixel per map cell, top row = 90°: blocked tinted, clear left transparent, unknown greyed.
+    nonisolated static func overlayImage(_ map: HorizonMap, night: Bool) -> CGImage? {
+        let W = map.nAz, H = map.nAlt
+        var px = [UInt8](repeating: 0, count: W * H * 4)
+        let blocked: (Double, Double, Double) = night ? (0.9, 0.0, 0.0) : (1.0, 0.32, 0.22)
+        for row in 0..<H {
+            let ia = H - 1 - row
+            for iz in 0..<W {
+                let v = map.cells[ia * W + iz], o = (row * W + iz) * 4
+                if v == HorizonMap.unknown {
+                    px[o] = 40; px[o + 1] = 40; px[o + 2] = 40; px[o + 3] = 110
+                } else {
+                    let a = 1 - Double(v) / 254          // blockedness
+                    let alpha = 0.55 * a
+                    px[o] = UInt8(255 * blocked.0 * alpha); px[o + 1] = UInt8(255 * blocked.1 * alpha)
+                    px[o + 2] = UInt8(255 * blocked.2 * alpha); px[o + 3] = UInt8(255 * alpha)
+                }
+            }
+        }
+        guard let prov = CGDataProvider(data: Data(px) as CFData) else { return nil }
+        return CGImage(width: W, height: H, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: W * 4, space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: prov,
+                       decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }

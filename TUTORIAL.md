@@ -69,20 +69,29 @@ either camera. **Stop** halts everything, wherever it is.
 ## Part 5 — Map your sky (the horizon sweep)
 
 *Sky map & plan* → **Map my sky**. The scope sweeps the whole sky with its wide-angle camera
-(≈27 frames, 10–15 minutes) and classifies every frame: bright, even sky versus trees, roof and
-poles in silhouette. **Do it at twilight** — that's when the sky is bright and everything else is a
-black shape, which is exactly what the classifier wants.
+(26 frames, about 5 minutes), stitches them into one panorama and recognises what's sky and what's
+tree, roof, wall or fence. It works from twilight into the night, on the alt-az mount or the
+equatorial wedge (frames are de-rotated automatically).
 
-Before the sweep starts, the app probes the sky with one frame: if it's still daylight-bright the
-sweep refuses to run (every frame would classify as open sky and ruin the map) — try again at
-twilight. Any single frame that stays saturated mid-sweep is saved for inspection but kept out of
-the map.
+The first time, the app offers to **Download model**: sky recognition uses NVIDIA's SegFormer-B2
+network (≈110 MB, fetched once from Hugging Face). NVIDIA licenses those weights for non-commercial
+use only, which is why they're downloaded rather than shipped with the app. Without the model the
+sweep still works, but judges sky by brightness alone — fine at twilight, unreliable at night, when
+lit walls are as bright as the sky.
 
-What comes back is an all-sky chart: blue = clear, red = blocked, grey = not surveyed.
+Before the sweep starts, the app meters the sky near the zenith: if it's still daylight-bright the
+sweep refuses to run (every frame would classify as open sky and ruin the map). Each frame then gets
+its own exposure, from milliseconds at dusk to a few seconds at high gain at night. A frame whose sky
+still clips is re-shot at the end of the sweep.
 
-- It updates live as the sweep progresses.
-- Anything wrong (a branch it called sky, a wire it swallowed) can be fixed with **Paint clear /
-  Paint blocked** — drag on the chart. Hand-painted cells survive re-mapping.
+What comes back is an all-sky chart (blue = clear, red = blocked, grey = not surveyed) and, below it,
+the stitched **Panorama** with the map laid over it.
+
+- The chart updates live as the sweep progresses.
+- Anything wrong (a branch it called sky, a patch of sky it called roof) can be fixed with **Paint
+  clear / Paint blocked** — drag on the panorama (you can see exactly what you're painting) or on
+  the chart. Hand-painted cells survive re-mapping.
+- **Rebuild from last sweep** re-stitches and re-recognises the saved frames without moving the arm.
 - Re-map whenever the surroundings change (a new fence, a tree cut down) — your hand edits stay.
 
 ## Part 6 — Plan the night (obstruction-aware)

@@ -87,7 +87,7 @@ final class HorizonTests: XCTestCase {
         let open = frame(skyRows: 1200, skyLevel: 0.7, lamp: false, exposure: 0.01, time: t)
         var tree = frame(skyRows: 0, skyLevel: 0, lamp: false, exposure: 0.12, time: t.addingTimeInterval(40))
         for i in stride(from: 0, to: tree.lum.count, by: 3) { tree.lum[i] = 0.45 }    // lit bark
-        tree.p97 = 0.45
+        tree.p97 = 0.45; tree.skyLevel = 0.45
         let floor = HorizonSurvey.skyFloor(for: tree, among: [open, tree])
         XCTAssertGreaterThan(floor, 0.9)                     // real sky would be ~12× brighter at this exposure
         XCTAssertFalse(HorizonSurvey.skyMask(tree, floor: floor).contains(true))
@@ -100,7 +100,7 @@ final class HorizonTests: XCTestCase {
         let open = frame(skyRows: 1200, skyLevel: 0.7, lamp: false, exposure: 0.01, time: t)
         var tree = frame(skyRows: 0, skyLevel: 0, lamp: false, exposure: 0.12, time: t.addingTimeInterval(1200))
         for i in stride(from: 0, to: tree.lum.count, by: 3) { tree.lum[i] = 0.45 }
-        tree.p97 = 0.45
+        tree.p97 = 0.45; tree.skyLevel = 0.45
         let floor = HorizonSurvey.skyFloor(for: tree, among: [open, tree])
         XCTAssertGreaterThan(floor, 0.9)
     }
@@ -278,5 +278,98 @@ final class DarkNeedTests: XCTestCase {
         XCTAssertTrue(DarkLibrary.needsDarks(temperature: 20, gain: 80, in: lib))       // no gain-80 darks at all
         XCTAssertEqual(DarkLibrary.matching(gain: 200, in: lib).count, 2)
         XCTAssertEqual(DarkInfo.from(URL(fileURLWithPath: "/tmp/MasterDark_10_15.0s_14.6C_g80_20261111-230000.fit"))?.temperature, 14.6)
+    }
+
+    /// Measured on the 2026-12-06 equatorial sweep: east of the meridian the image is rolled one way, west the other.
+    func testParallacticAngle() {
+        XCTAssertEqual(Astro.parallacticAngle(AltAz(alt: 18, az: 180), latitude: 37.36), 0, accuracy: 1e-6)
+        XCTAssertEqual(Astro.parallacticAngle(AltAz(alt: 18, az: 30), latitude: 37.36), -47, accuracy: 1)
+        XCTAssertEqual(Astro.parallacticAngle(AltAz(alt: 18, az: 330), latitude: 37.36), 47, accuracy: 1)
+    }
+
+    /// A frame shot on an equatorial wedge is rolled; once de-rotated it must classify like the upright one —
+    /// sky above, wall below — and project to the same altitudes.
+    func testRolledFrameClassifiesUpright() {
+        let W = 2160, H = 3840, roll = 50.0
+        var d = [Float](repeating: 0.15, count: W * H)
+        // Sky = everything above a horizon line through the centre, as seen by a sensor rolled by `roll`.
+        let r = roll * .pi / 180
+        for y in 0..<H { for x in 0..<W {
+            let u = Double(x) - Double(W) / 2, v = -(Double(y) - Double(H) / 2)
+            let up = u * sin(r) + v * cos(r)          // true "up" component of this sensor pixel
+            if up > 0 { d[y * W + x] = 0.8 }
+        } }
+        let f = HorizonSurvey.Frame(cfa: Image(width: W, height: H, channels: 1, data: d), pointing: AltAz(alt: 30, az: 100),
+                                    exposure: 0.01, time: Date(), roll: roll)
+        XCTAssertGreaterThan(f.width, W / 8)          // canvas grew to hold the tilted frame
+        let m = HorizonSurvey.skyMask(f, floor: 0)
+        var acc = HorizonSurvey.Accumulator()
+        acc.add(f, mask: m)
+        XCTAssertEqual(acc.map.clear(alt: 40, az: 100) ?? -1, 1, accuracy: 0.05)   // above the line
+        XCTAssertEqual(acc.map.clear(alt: 20, az: 100) ?? -1, 0, accuracy: 0.05)   // below it
+        XCTAssertEqual(acc.map.clear(alt: 45, az: 85) ?? -1, 1, accuracy: 0.05)
+    }
+
+    func testExposureLadder() {
+        XCTAssertEqual(HorizonSurvey.setting(effective: 0.1).gain, 80)
+        let n = HorizonSurvey.setting(effective: 150)
+        XCTAssertEqual(n.gain, 400)
+        XCTAssertEqual(n.seconds * HorizonSurvey.gainFactor(400), 150, accuracy: 1e-6)
+        XCTAssertLessThan(HorizonSurvey.exposureGuess(sunAltitude: 0), 0.1)
+        XCTAssertEqual(HorizonSurvey.exposureGuess(sunAltitude: -18), 100)
+    }
+
+    /// A rolled frame with sky above a horizon line through its centre lands in the panorama upright:
+    /// bright above the pointing's altitude, dark below, at the right azimuth.
+    func testPanoramaProjectsRolledFrame() {
+        let W = 2160, H = 3840, roll = 40.0, r = roll * .pi / 180
+        var d = [Float](repeating: 0.07, count: W * H)
+        for y in 0..<H { for x in 0..<W {
+            let u = Double(x) - Double(W) / 2, v = -(Double(y) - Double(H) / 2)
+            if u * sin(r) + v * cos(r) > 0 { d[y * W + x] = 0.6 }
+        } }
+        var pano = SkyPanorama()
+        XCTAssertTrue(pano.add(cfa: Image(width: W, height: H, channels: 1, data: d), pointing: AltAz(alt: 30, az: 200),
+                               roll: roll, effectiveExposure: 1, bias: 0.0625))
+        XCTAssertFalse(pano.add(cfa: Image(width: W, height: H, channels: 1, data: d), pointing: AltAz(alt: 30, az: 230),
+                                roll: roll, effectiveExposure: 1, bias: 0.0625))      // byte-identical repeat is refused
+        func level(_ alt: Double, _ az: Double) -> Float {
+            let p = SkyPanorama.point(alt: alt, az: az), i = Int(p.y) * SkyPanorama.width + Int(p.x)
+            return pano.acc[i * 3 + 1] / pano.weight[i]
+        }
+        XCTAssertGreaterThan(level(38, 200), 0.4)
+        XCTAssertLessThan(level(22, 200), 0.05)
+        XCTAssertGreaterThan(level(40, 188), 0.4)
+    }
+
+    /// Obstructions stand on the ground: a "not sky" island floating in the sky is turned back into sky.
+    func testFloatingObstructionsAreDropped() {
+        var pano = SkyPanorama()
+        for i in 0..<pano.weight.count { pano.weight[i] = 1 }
+        var sky = [Float](repeating: 0.9, count: pano.weight.count)
+        let PW = SkyPanorama.width
+        func block(alt: ClosedRange<Double>, az: ClosedRange<Double>) {
+            for y in 0..<SkyPanorama.height { for x in 0..<PW {
+                let h = SkyPanorama.altAz(x: Double(x) + 0.5, y: Double(y) + 0.5)
+                if alt.contains(h.alt) && az.contains(h.az) { sky[y * PW + x] = 0.1 }
+            } }
+        }
+        block(alt: -10...25, az: 100...140)     // a tree, rooted below the horizon
+        block(alt: 50...60, az: 200...220)      // a floating blob
+        let out = pano.groundedObstructions(sky)
+        let tree = SkyPanorama.point(alt: 20, az: 120), blob = SkyPanorama.point(alt: 55, az: 210)
+        XCTAssertLessThan(out[Int(tree.y) * PW + Int(tree.x)], 0.5)
+        XCTAssertGreaterThan(out[Int(blob.y) * PW + Int(blob.x)], 0.5)
+    }
+
+    func testSafeTensorsReader() throws {
+        let header = #"{"a.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"__metadata__":{"format":"pt"}}"#
+        var d = Data()
+        var n = UInt64(header.utf8.count); d.append(Data(bytes: &n, count: 8)); d.append(Data(header.utf8))
+        for v: Float in [1, 2, 3, 4] { var x = v; d.append(Data(bytes: &x, count: 4)) }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("t.safetensors")
+        try d.write(to: url)
+        let t = try SafeTensors(url: url).floats("a.weight")
+        XCTAssertEqual(t.shape, [2, 2]); XCTAssertEqual(t.values, [1, 2, 3, 4])
     }
 }

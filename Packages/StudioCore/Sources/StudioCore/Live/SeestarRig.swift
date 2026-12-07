@@ -46,7 +46,22 @@ public final class SeestarRig: @unchecked Sendable {
     /// The mount's coordinate frame (ASCOM EquatorialSystem: 1 = JNow, 2 = J2000). Everything outside this
     /// class is J2000; we convert at the boundary.
     public private(set) var mountUsesJNow = true
+    /// ASCOM AlignmentMode 1/2: on an equatorial wedge. The cameras then stay aligned to RA/Dec, so their
+    /// images roll against the horizon by the parallactic angle.
+    public private(set) var polarAligned = false
     private var lastGain: [Int: Int] = [:]
+    /// Signature of each camera's last downloaded image. The driver sometimes reports the previous image as
+    /// ready right after a new exposure starts and hands back that old buffer — seen twice on 2026-12-06,
+    /// byte-identical frames 36° apart — so a repeat signature means "not the new image yet".
+    private var lastImageSignature: [Int: UInt64] = [:]
+
+    /// Cheap fingerprint of an image: a few thousand pixels spread over the frame, bit patterns mixed.
+    public static func signature(_ img: Image) -> UInt64 {
+        var h: UInt64 = 1469598103934665603
+        let d = img.data, step = max(1, d.count / 4093)
+        for i in stride(from: 0, to: d.count, by: step) { h = (h ^ UInt64(d[i].bitPattern)) &* 1099511628211 }
+        return h
+    }
     public var name: String { devices.first { $0.type == "Telescope" }?.name.replacingOccurrences(of: " Telescope", with: "") ?? "Seestar" }
 
     static let telescope = "telescope/0", wheel = "filterwheel/0", focuser = "focuser/0", dew = "switch/0"
@@ -68,6 +83,7 @@ public final class SeestarRig: @unchecked Sendable {
         }
         filterNames = (try? await client.strings(Self.wheel, "names")) ?? []
         if let sys = try? await client.int(Self.telescope, "equatorialsystem") { mountUsesJNow = sys != 2 }
+        if let mode = try? await client.int(Self.telescope, "alignmentmode") { polarAligned = mode != 0 }
     }
 
     func toMount(_ c: SkyCoord) -> SkyCoord { mountUsesJNow ? Astro.toJNow(c) : c }
@@ -138,8 +154,10 @@ public final class SeestarRig: @unchecked Sendable {
     public func stop() async throws { try await client.put(Self.telescope, "abortslew", timeout: 10) }
 
     /// Wait until the mount reports it has finished moving, plus a beat for vibrations to settle.
-    public func waitWhileSlewing(limit: TimeInterval = 240) async throws {
-        try await Task.sleep(for: .seconds(1))
+    /// `startDelay` covers the moment after a GoTo before the driver reports it as slewing; pass 0 when the
+    /// slew was started long enough ago.
+    public func waitWhileSlewing(limit: TimeInterval = 240, startDelay: Double = 1) async throws {
+        if startDelay > 0 { try await Task.sleep(for: .seconds(startDelay)) }
         let start = Date()
         while try await client.bool(Self.telescope, "slewing") {
             if Date().timeIntervalSince(start) > limit { throw AlpacaError.badResponse("still moving after \(Int(limit)) s") }
@@ -202,8 +220,22 @@ public final class SeestarRig: @unchecked Sendable {
 
     // MARK: Imaging
 
+    /// An exposure whose shutter has closed but whose pixels are still on the camera.
+    public struct PendingExposure: Sendable {
+        public var camera: RigCamera, seconds: Double, gain: Int, light: Bool, object: String?
+        public var start: Date
+        /// Mount, focuser etc. read while the shutter was open.
+        public var status: RigStatus
+    }
+
     /// Take one exposure and download it. Cancelling aborts the exposure on the camera.
     public func expose(_ cam: RigCamera, seconds: Double, gain: Int, object: String? = nil, light: Bool = true) async throws -> RigExposure {
+        try await download(try await startExposure(cam, seconds: seconds, gain: gain, object: object, light: light))
+    }
+
+    /// Expose and wait until the image is ready on the camera, but don't download it: the arm is free to
+    /// move again, so a caller can slew to its next target while `download` runs (16 MB takes ~8 s).
+    public func startExposure(_ cam: RigCamera, seconds: Double, gain: Int, object: String? = nil, light: Bool = true) async throws -> PendingExposure {
         let d = cam.device
         if lastGain[cam.rawValue] != gain {
             try await client.put(d, "gain", ["Gain": String(gain)])
@@ -225,15 +257,30 @@ public final class SeestarRig: @unchecked Sendable {
             _ = try? await client.put(d, "abortexposure", timeout: 5)
             throw error
         }
-        let cfa = try await client.imageBytes(d)
-        let pre = await preStatus
+        return PendingExposure(camera: cam, seconds: seconds, gain: gain, light: light, object: object, start: start, status: await preStatus)
+    }
+
+    public func download(_ p: PendingExposure) async throws -> RigExposure {
+        let cam = p.camera, seconds = p.seconds, pre = p.status
+        var cfa = try await client.imageBytes(cam.device)
+        var sig = Self.signature(cfa)
+        let started = Date()
+        while sig == lastImageSignature[cam.rawValue] {
+            // Stale: the previous exposure's buffer. Wait for the real one.
+            if Date().timeIntervalSince(started) > 20 { throw AlpacaError.staleImage }
+            try await Task.sleep(for: .milliseconds(500))
+            guard try await client.bool(cam.device, "imageready") else { continue }
+            cfa = try await client.imageBytes(cam.device)
+            sig = Self.signature(cfa)
+        }
+        lastImageSignature[cam.rawValue] = sig
         var h = FITSHeader()
         h.setString("CREATOR", "Seestar Studio (Alpaca)")
         h.setString("TELESCOP", name)
-        h.setString("IMAGETYP", light ? "Light" : "Dark")
+        h.setString("IMAGETYP", p.light ? "Light" : "Dark")
         h.set("EXPTIME", seconds, comment: "Exposure time in seconds")
         h.set("EXPOSURE", seconds)
-        h.set("GAIN", gain)
+        h.set("GAIN", p.gain)
         h.setString("BAYERPAT", Self.bayerPattern)
         h.set("WIDECAM", cam == .wide ? 1 : 0)
         h.set("XPIXSZ", cam == .wide ? 1.6 : 2.9)
@@ -241,13 +288,13 @@ public final class SeestarRig: @unchecked Sendable {
         if cam == .telephoto { h.set("FOCALLEN", 260.0) }
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "UTC")
         f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS"
-        h.setString("DATE-OBS", f.string(from: start))
+        h.setString("DATE-OBS", f.string(from: p.start))
         if let t = pre.sensorTemperature { h.set("CCD-TEMP", (t * 10).rounded() / 10) }
         if let r = pre.ra, let dd = pre.dec { h.set("RA", r); h.set("DEC", dd) }
         if let s = pre.site { h.set("SITELAT", s.latitude); h.set("SITELONG", s.longitude) }
         if let fp = pre.focuser { h.set("FOCUSPOS", fp) }
         if let fn = filterName(pre.filterIndex) { h.setString("FILTER", fn == "IR" ? "IRCUT" : fn) }
-        if let object { h.setString("OBJECT", object) }
+        if let object = p.object { h.setString("OBJECT", object) }
         return RigExposure(cfa: cfa, header: h)
     }
 }

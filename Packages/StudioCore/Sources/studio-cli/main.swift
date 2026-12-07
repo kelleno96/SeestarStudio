@@ -1,5 +1,7 @@
 import Foundation
 import StudioCore
+import ImageIO
+import CoreGraphics
 
 let args = CommandLine.arguments
 func t() -> Double { Date().timeIntervalSince1970 }
@@ -43,19 +45,79 @@ if args.count > 2 && args[1] == "live" {
             if args[2] == "survey" {   // live survey <outdir>: the full horizon sweep
                 let out = URL(fileURLWithPath: args[3])
                 try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-                let mapURL = out.appendingPathComponent("horizon.json")
-                let map = try await HorizonSurvey.run(rig: rig, previous: HorizonMap.load(mapURL), saveFramesTo: out) { p in
-                    print(String(format: "[%d/%d] %@", p.index, p.total, p.message))
+                let mapURL = out.appendingPathComponent("horizon.json"); let t0 = Date()
+                let seg = SkyModel.isInstalled ? try SkySegmenter(weightsURL: SkyModel.localURL) : nil
+                let map = try await HorizonSurvey.run(rig: rig, previous: HorizonMap.load(mapURL), saveFramesTo: out, segmenter: seg) { p in
+                    print(String(format: "%6.1fs [%d/%d] %@", Date().timeIntervalSince(t0), p.index, p.total, p.message))
                 }
-                try map.save(mapURL)
-                let prof = map.horizonProfile()
-                print(String(format: "coverage %.1f%%", map.coverage * 100))
+                try map.map.save(mapURL)
+                let prof = map.map.horizonProfile()
+                print(String(format: "coverage %.1f%%", map.map.coverage * 100))
                 print("horizon every 15°:", stride(from: 0, to: 360, by: 15).map { "\($0)°:\(Int(prof[$0].rounded()))" }.joined(separator: " "))
             }
             await rig.disconnect()
         } catch { print("error: \(error.localizedDescription)") }
     }
     sem.wait()
+    exit(0)
+}
+
+// `studio-cli skymodel install <file>` — verify and install a local copy of the segmentation weights.
+if args.count > 3 && args[1] == "skymodel" && args[2] == "install" {
+    try SkyModel.install(from: URL(fileURLWithPath: args[3]))
+    print("installed at \(SkyModel.localURL.path)")
+    exit(0)
+}
+
+// `studio-cli skymap <survey folder> <out dir> [--eq]` — stitch a saved sweep, segment it, write horizon.json,
+// pano.jpg and overlay.png. Weights: the installed model, or $SKY_WEIGHTS.
+if args.count > 3 && args[1] == "skymap" {
+    let t0 = Date()
+    let pano = try SkyPanorama.build(fromSurveyFolder: URL(fileURLWithPath: args[2]), equatorial: args.contains("--eq"))
+    print(String(format: "stitched %d frames in %.1fs", pano.frameCount, Date().timeIntervalSince(t0)))
+    let weights = ProcessInfo.processInfo.environment["SKY_WEIGHTS"].map { URL(fileURLWithPath: $0) } ?? SkyModel.localURL
+    let seg = try SkySegmenter(weightsURL: weights)
+    let t1 = Date()
+    let r = try pano.classify(segmenter: seg, site: nil, previous: nil)
+    print(String(format: "segmented in %.1fs; coverage %.1f%%", Date().timeIntervalSince(t1), r.map.coverage * 100))
+    let out = URL(fileURLWithPath: args[3])
+    try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+    try r.map.save(out.appendingPathComponent("horizon.json"))
+    if let img = pano.displayImage() { try SkyPanorama.writeJPEG(img, to: out.appendingPathComponent("pano.jpg")) }
+    var ov = r.rgb
+    for i in 0..<(SkyPanorama.width * SkyPanorama.height) where pano.isValid(i) && r.sky[i] > 0.5 {
+        ov[i * 3] = UInt8(Float(ov[i * 3]) * 0.45); ov[i * 3 + 1] = UInt8(Float(ov[i * 3 + 1]) * 0.45 + 60); ov[i * 3 + 2] = UInt8(Float(ov[i * 3 + 2]) * 0.45 + 140)
+    }
+    if let img = SkyPanorama.cgImage(rgb: ov, width: SkyPanorama.width, height: SkyPanorama.height) {
+        try SkyPanorama.writeJPEG(img, to: out.appendingPathComponent("overlay.jpg"))
+    }
+    let prof = r.map.horizonProfile()
+    print("horizon every 15°:", stride(from: 0, to: 360, by: 15).map { "\($0)°:\(Int(prof[$0].rounded()))" }.joined(separator: " "))
+    exit(0)
+}
+
+// `studio-cli segformer <weights.safetensors> <in.png> <out.f32>` — run the sky segmenter on an image; writes the
+// 1/4-resolution logits (h·w·150 float32) for comparison against PyTorch.
+if args.count > 4 && args[1] == "segformer" {
+    import_png: do {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: args[3]) as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { print("can't read \(args[3])"); exit(1) }
+        let W = cg.width, H = cg.height
+        var rgba = [UInt8](repeating: 0, count: W * H * 4)
+        let ctx = CGContext(data: &rgba, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4, space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: W, height: H))
+        var rgb = [UInt8](repeating: 0, count: W * H * 3)
+        for i in 0..<(W * H) { rgb[i * 3] = rgba[i * 4]; rgb[i * 3 + 1] = rgba[i * 4 + 1]; rgb[i * 3 + 2] = rgba[i * 4 + 2] }
+        let seg = try SkySegmenter(weightsURL: URL(fileURLWithPath: args[2]))
+        for run in 0..<2 {
+            let t0 = Date()
+            let r = try seg.skyProbability(rgb: rgb, width: W, height: H)
+            print(String(format: "run %d: %dx%d in %.2fs, logits %dx%d, mean P(sky) %.3f", run, W, H, Date().timeIntervalSince(t0), r.lw, r.lh,
+                         r.sky.reduce(0, +) / Float(r.sky.count)))
+            if run == 1 { try r.logits.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: URL(fileURLWithPath: args[4])) }
+        }
+    }
     exit(0)
 }
 
@@ -67,13 +129,33 @@ if args.count > 3 && args[1] == "horizon" {
         guard let alt = h.double("MNT-ALT"), let az = h.double("MNT-AZ"), let exp = h.exposure, let t = h.dateObs else {
             print("skip \(path): needs MNT-ALT, MNT-AZ, EXPTIME, DATE-OBS"); continue
         }
-        frames.append(HorizonSurvey.Frame(cfa: img, pointing: AltAz(alt: alt, az: az), exposure: exp, time: t))
+        // Older frames lack MNT-ROLL / BIASLVL: HORIZON_EQ=1 derives the roll from the site (equatorial wedge),
+        // and the pedestal defaults to 0 (fine at twilight, wrong at night).
+        var roll = h.double("MNT-ROLL") ?? 0
+        if h.double("MNT-ROLL") == nil, ProcessInfo.processInfo.environment["HORIZON_EQ"] == "1", let lat = h.double("SITELAT") {
+            roll = -Astro.parallacticAngle(AltAz(alt: alt, az: az), latitude: lat)
+        }
+        frames.append(HorizonSurvey.Frame(cfa: img, pointing: AltAz(alt: alt, az: az), exposure: exp, time: t,
+                                          gain: Int(h.double("GAIN") ?? 80), bias: Float(h.double("BIASLVL") ?? 0), roll: roll))
     }
+    let night = HorizonSurvey.nightSky(frames)
+    if let night { print(String(format: "night sky reference %.4f / s at gain 80", night)) }
     for (k, f) in frames.enumerated() {
         let floor = HorizonSurvey.skyFloor(for: f, among: frames)
-        let m = HorizonSurvey.skyMask(f, floor: floor)
-        print(String(format: "%2d alt %4.0f az %5.0f  exp %.4f  p97 %.2f floor %.2f  clear %3.0f%%", k, f.pointing.alt, f.pointing.az,
-                     f.exposure, f.p97, floor, 100 * Double(m.filter { $0 }.count) / Double(m.count)))
+        let m = HorizonSurvey.skyMask(f, floor: floor, nightSky: night)
+        if let dir = ProcessInfo.processInfo.environment["HORIZON_MASKS"] {   // debug: canvas + mask as PGM
+            let hi = max(1e-4, f.rowSky.max() ?? 1)
+            var px = [UInt8](repeating: 0, count: f.width * f.height * 2)
+            for i in 0..<(f.width * f.height) {
+                let v = f.isValid(i) ? UInt8(max(0, min(255, 40 + 200 * f.lum[i] / hi))) : 0
+                px[(i / f.width) * f.width * 2 + i % f.width] = v
+                px[(i / f.width) * f.width * 2 + f.width + i % f.width] = !f.isValid(i) ? 0 : (m[i] ? 255 : 60)
+            }
+            var d = Data("P5\n\(f.width * 2) \(f.height)\n255\n".utf8); d.append(contentsOf: px)
+            try d.write(to: URL(fileURLWithPath: dir).appendingPathComponent(String(format: "mask_%02d.pgm", k)))
+        }
+        print(String(format: "%2d alt %4.0f az %5.0f roll %4.0f  exp %.4f g%d  p97 %.3f floor %.3f  clear %3.0f%%", k, f.pointing.alt, f.pointing.az,
+                     f.roll, f.exposure, f.gain, f.p97, floor, 100 * Double(m.filter { $0 }.count) / Double(m.count)))
     }
     let map = HorizonSurvey.buildMap(frames, site: nil, previous: nil)
     try map.save(URL(fileURLWithPath: args[2]))

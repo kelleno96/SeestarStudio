@@ -1,6 +1,7 @@
 import SwiftUI
 import StudioCore
 import Observation
+import ImageIO
 
 /// Live connection to the Seestar over ASCOM Alpaca. Owns polling, the command queue and the activity log.
 /// Nothing here moves the telescope unless one of the explicitly named motion methods is called from the UI.
@@ -38,7 +39,20 @@ final class LiveModel {
 
     // Horizon map (what this spot in the yard can see) and the survey that builds it.
     var horizon: HorizonMap?
-    var horizonURL: URL? { didSet { horizon = horizonURL.flatMap(HorizonMap.load) } }
+    var horizonURL: URL? {
+        didSet {
+            horizon = horizonURL.flatMap(HorizonMap.load)
+            panorama = panoramaURL.flatMap { u in
+                CGImageSourceCreateWithURL(u as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            }
+        }
+    }
+    /// The last sweep stitched into one alt/az picture (`SkyPanorama` geometry), shown for painting fixes.
+    var panorama: CGImage?
+    var panoramaURL: URL? { horizonURL?.deletingLastPathComponent().appendingPathComponent("horizon-pano.jpg") }
+    /// Sky-recognition model download in progress (0…1).
+    var modelDownload: Double?
+    var modelInstalled = SkyModel.isInstalled
     var surveying = false
     var surveyProgress: HorizonSurvey.Progress?
     private var surveyTask: Task<Void, Never>?
@@ -183,19 +197,22 @@ final class LiveModel {
         busy = "Mapping the sky"
         note("Sky survey started: \(HorizonSurvey.plan().count) wide-angle frames")
         let previous = horizon
-        let framesDir = horizonURL?.deletingLastPathComponent().appendingPathComponent("Horizon survey/\(Self.stamp())")
+        let framesDir = surveyFolder?.appendingPathComponent(Self.stamp())
         surveyTask = Task {
             defer { surveying = false; if busy == "Mapping the sky" { busy = nil } }
             do {
-                let map = try await HorizonSurvey.run(rig: rig, previous: previous, saveFramesTo: framesDir) { p in
+                let segmenter = modelInstalled ? try? SkySegmenter(weightsURL: SkyModel.localURL) : nil
+                let r = try await HorizonSurvey.run(rig: rig, previous: previous, saveFramesTo: framesDir, segmenter: segmenter) { p in
                     Task { @MainActor in
                         self.surveyProgress = p
                         if let m = p.map { self.horizon = m }
                     }
                 }
-                horizon = map
+                horizon = r.map
                 saveHorizon()
-                note(String(format: "Sky map finished — %.0f%% of the sky covered", map.coverage * 100))
+                await savePanorama(r.panorama)
+                note(String(format: "Sky map finished — %.0f%% of the sky covered%@", r.map.coverage * 100,
+                            r.segmented ? "" : " (brightness only: download the sky model for better night maps)"))
             } catch is CancellationError {
                 note("Sky survey stopped")
             } catch {
@@ -206,6 +223,65 @@ final class LiveModel {
     }
 
     func stopSurvey() { surveyTask?.cancel(); stop() }
+
+    var surveyFolder: URL? { horizonURL?.deletingLastPathComponent().appendingPathComponent("Horizon survey") }
+
+    /// The most recent sweep's frames on disk.
+    var lastSurveyFrames: URL? {
+        guard let dir = surveyFolder,
+              let subs = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
+        return subs.filter { $0.hasDirectoryPath }.sorted { $0.lastPathComponent < $1.lastPathComponent }.last
+    }
+
+    /// Re-map from the last sweep's saved frames — no arm movement. Hand edits are kept.
+    func rebuildFromLastSurvey() {
+        guard let folder = lastSurveyFrames, modelInstalled, !surveying else { return }
+        surveying = true
+        busy = "Re-mapping from saved frames"
+        let previous = horizon, site = status?.site ?? horizon?.site
+        let equatorial = rig?.polarAligned ?? false
+        note("Re-mapping the sky from \(folder.lastPathComponent)")
+        Task {
+            defer { surveying = false; if busy == "Re-mapping from saved frames" { busy = nil } }
+            do {
+                let (map, pano) = try await Task.detached(priority: .userInitiated) {
+                    let pano = try SkyPanorama.build(fromSurveyFolder: folder, equatorial: equatorial)
+                    let r = try pano.classify(segmenter: try SkySegmenter(weightsURL: SkyModel.localURL), site: site, previous: previous)
+                    return (r.map, pano)
+                }.value
+                horizon = map
+                saveHorizon()
+                await savePanorama(pano)
+                note(String(format: "Sky map rebuilt from %d frames — %.0f%% covered", pano.frameCount, map.coverage * 100))
+            } catch {
+                note("Re-mapping failed: \(error.localizedDescription)", error: true)
+            }
+        }
+    }
+
+    func savePanorama(_ pano: SkyPanorama) async {
+        guard !pano.isEmpty else { return }
+        let img = await Task.detached(priority: .userInitiated) { pano.displayImage() }.value
+        panorama = img
+        guard let img, let url = panoramaURL else { return }
+        do { try SkyPanorama.writeJPEG(img, to: url) } catch { note("Couldn't save the sky panorama: \(error.localizedDescription)", error: true) }
+    }
+
+    func downloadSkyModel() {
+        guard modelDownload == nil, !modelInstalled else { return }
+        modelDownload = 0
+        note("Downloading the sky recognition model (NVIDIA SegFormer-B2, ≈110 MB)")
+        Task {
+            do {
+                try await SkyModel.download { f in Task { @MainActor in self.modelDownload = f } }
+                modelInstalled = true
+                note("Sky recognition model installed")
+            } catch {
+                note("Model download failed: \(error.localizedDescription)", error: true)
+            }
+            modelDownload = nil
+        }
+    }
 
     func saveHorizon() {
         guard let horizon, let url = horizonURL else { return }

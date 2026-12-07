@@ -35,31 +35,59 @@ public struct WideCameraModel: Codable, Sendable, Hashable {
 public enum HorizonSurvey {
     /// Pointings that cover the whole sky with overlap, ordered to keep slews short.
     public static func plan(_ cam: WideCameraModel = WideCameraModel()) -> [AltAz] {
+        // Top down: the first pointing is open sky, so it meters the sweep (low pointings are full of house,
+        // and lit windows would set the exposure).
         var out = [AltAz]()
-        for az in stride(from: 0.0, to: 360, by: 30) { out.append(AltAz(alt: 18, az: az)) }
-        for az in stride(from: 342.0, through: 0, by: -36) { out.append(AltAz(alt: 50, az: az)) }
-        for az in [0.0, 90, 180, 270] { out.append(AltAz(alt: 80, az: az)) }
+        for az in [180.0, 270, 0, 90] { out.append(AltAz(alt: 80, az: az)) }
+        for az in stride(from: 90.0, to: 450, by: 36) { out.append(AltAz(alt: 50, az: Astro.norm360(az))) }
+        for az in stride(from: 90.0, to: 450, by: 30) { out.append(AltAz(alt: 18, az: Astro.norm360(az))) }
         return out
     }
 
     /// Analysis grid: full-res pixels per mask cell.
     public static let binning = 8
 
+    /// Gain is in 0.1 dB steps (measured at night: gain 400 gives ≈37× the signal of gain 80).
+    public static func gainFactor(_ gain: Int) -> Double { pow(10, Double(gain - 80) / 200) }
+
     /// One survey frame, reduced to what the classifier needs (≈0.5 MB instead of 16 MB).
+    ///
+    /// The luminance is bias-subtracted, vignetting-corrected and resampled onto an *upright* canvas: up is
+    /// the zenith, +x is increasing azimuth. On an alt-az mount that's just the sensor; on an equatorial
+    /// wedge the sensor is rolled by the parallactic angle, so the canvas is rotated back and grows to hold
+    /// the whole tilted frame — pixels outside the sensor are marked invalid.
     public struct Frame: Sendable {
-        public var lum: [Float]                 // binned, vignetting-corrected
+        public var lum: [Float]
+        /// nil when every canvas pixel comes from the sensor (no roll).
+        public var valid: [Bool]?
         public var width: Int, height: Int
         public var pointing: AltAz
         public var exposure: Double
+        public var gain: Int
+        /// Sensor pedestal (0…1) that was subtracted.
+        public var bias: Float
+        /// Image roll, degrees: true sky = sensor rotated counter-clockwise by this.
+        public var roll: Double
         public var time: Date
         public var p97: Float
+        /// Brightness of the highest part of the frame (95th percentile of the top fifth of the upright
+        /// canvas). Lit windows and porch lights sit low; at night they'd swamp a whole-frame percentile and
+        /// make a frame of house look like bright sky, so radiance and metering use this instead.
+        public var skyLevel: Float
         /// Sky brightness per row. Twilight sky darkens smoothly towards the zenith, so a single threshold per
         /// frame fails; instead each row's brightest pixels are fitted with a smooth curve down the frame,
         /// ignoring rows that sit well below it (rows that are mostly roof or tree).
         public var rowSky: [Float]
-        public var radiance: Double? { p97 < 0.95 ? Double(p97) / exposure : nil }   // nil when clipped
 
-        public init(cfa: Image, pointing: AltAz, exposure: Double, time: Date, cam: WideCameraModel = WideCameraModel()) {
+        /// Exposure in gain-80 seconds, so frames at different gains compare.
+        public var effectiveExposure: Double { exposure * HorizonSurvey.gainFactor(gain) }
+        /// The sky itself is clipped (lamps and lit walls clipping elsewhere in the frame don't count).
+        public var saturated: Bool { skyLevel + bias > 0.97 }
+        public var radiance: Double? { skyLevel + bias < 0.95 ? Double(skyLevel) / effectiveExposure : nil }   // nil when clipped
+        @inline(__always) public func isValid(_ i: Int) -> Bool { valid?[i] ?? true }
+
+        public init(cfa: Image, pointing: AltAz, exposure: Double, time: Date, gain: Int = 80, bias: Float = 0,
+                    roll: Double = 0, cam: WideCameraModel = WideCameraModel()) {
             let b = HorizonSurvey.binning, W = cfa.width / b, H = cfa.height / b
             var L = [Float](repeating: 0, count: W * H)
             let cx = Double(cfa.width) / 2, cy = Double(cfa.height) / 2
@@ -70,39 +98,71 @@ public enum HorizonSurvey {
                             var s: Float = 0
                             for j in 0..<b { let row = (y * b + j) * cfa.width + x * b; for i in 0..<b { s += src[row + i] } }
                             let r = hypot((Double(x) + 0.5) * Double(b) - cx, (Double(y) + 0.5) * Double(b) - cy)
-                            dst[y * W + x] = s / Float(b * b) / cam.vignetting(r)
+                            dst[y * W + x] = (s / Float(b * b) - bias) / cam.vignetting(r)
                         }
                     }
                 }
             }
-            lum = L; width = W; height = H
-            self.pointing = pointing; self.exposure = exposure; self.time = time
             p97 = Stats.percentile(L, 0.97)
-            rowSky = HorizonSurvey.fitRowSky(L, W, H)
+            self.pointing = pointing; self.exposure = exposure; self.time = time
+            self.gain = gain; self.bias = bias
+            let total = roll + cam.rollDegrees
+            if abs(total) < 0.05 {
+                lum = L; valid = nil; width = W; height = H; self.roll = 0
+            } else {
+                let r = total * .pi / 180, c = cos(r), s = sin(r)
+                let Wc = Int((abs(Double(W) * c) + abs(Double(H) * s)).rounded(.up))
+                let Hc = Int((abs(Double(W) * s) + abs(Double(H) * c)).rounded(.up))
+                var out = [Float](repeating: 0, count: Wc * Hc), ok = [Bool](repeating: false, count: Wc * Hc)
+                for yc in 0..<Hc {
+                    let up = -(Double(yc) + 0.5 - Double(Hc) / 2)
+                    for xc in 0..<Wc {
+                        let dx = Double(xc) + 0.5 - Double(Wc) / 2
+                        let su = dx * c + up * s, sv = -dx * s + up * c        // canvas → sensor: rotate by −roll
+                        let xs = Int((Double(W) / 2 + su).rounded(.down)), ys = Int((Double(H) / 2 - sv).rounded(.down))
+                        guard xs >= 0, ys >= 0, xs < W, ys < H else { continue }
+                        out[yc * Wc + xc] = L[ys * W + xs]; ok[yc * Wc + xc] = true
+                    }
+                }
+                lum = out; valid = ok; width = Wc; height = Hc; self.roll = total
+            }
+            rowSky = HorizonSurvey.fitRowSky(lum, width, height, valid: valid)
+            var top = [Float]()
+            for y in 0..<max(1, height / 5) { for x in 0..<width where valid?[y * width + x] ?? true { top.append(lum[y * width + x]) } }
+            skyLevel = top.isEmpty ? p97 : Stats.percentile(top, 0.95)
         }
     }
 
     /// Robust straight-line fit of log(row 95th percentile) down the frame: an upper envelope seeded with the
     /// brightest 30 % of rows, refitted without rows that fall well below it, and capped at the brightest row seen.
-    static func fitRowSky(_ L: [Float], _ W: Int, _ H: Int) -> [Float] {
-        var e = [Double](repeating: 0, count: H)
-        for y in 0..<H { e[y] = log(max(1e-4, Double(Stats.percentile(Array(L[(y * W)..<((y + 1) * W)]), 0.95)))) }
-        let seed = e.sorted()[Int(Double(H) * 0.7)]
-        var use = e.map { $0 >= seed }
-        var a = e.max() ?? 0, b = 0.0
+    /// Rows with too little of the sensor in them (corners of a rotated canvas) don't vote.
+    static func fitRowSky(_ L: [Float], _ W: Int, _ H: Int, valid: [Bool]? = nil) -> [Float] {
+        var e = [Double?](repeating: nil, count: H)
+        let minPix = max(4, W / 10)
+        for y in 0..<H {
+            let row: [Float]
+            if let valid { row = (0..<W).compactMap { valid[y * W + $0] ? L[y * W + $0] : nil } }
+            else { row = Array(L[(y * W)..<((y + 1) * W)]) }
+            if row.count >= minPix { e[y] = log(max(1e-4, Double(Stats.percentile(row, 0.95)))) }
+        }
+        let known = e.compactMap { $0 }
+        guard !known.isEmpty else { return [Float](repeating: 1e-4, count: H) }
+        let seed = known.sorted()[Int(Double(known.count) * 0.7)]
+        var use = e.map { ($0 ?? -.infinity) >= seed }
+        var a = known.max() ?? 0, b = 0.0
         for _ in 0..<6 {
             var n = 0.0, st = 0.0, se = 0.0, stt = 0.0, ste = 0.0
             for y in 0..<H where use[y] {
-                let t = Double(y) / Double(H)
-                n += 1; st += t; se += e[y]; stt += t * t; ste += t * e[y]
+                let t = Double(y) / Double(H), ey = e[y]!
+                n += 1; st += t; se += ey; stt += t * t; ste += t * ey
             }
             guard n >= 3 else { break }
             let d = n * stt - st * st
             b = abs(d) > 1e-12 ? (n * ste - st * se) / d : 0
             a = (se - b * st) / n
-            for y in 0..<H { use[y] = e[y] > a + b * Double(y) / Double(H) - log(1.3) }
+            for y in 0..<H { use[y] = (e[y] ?? -.infinity) > a + b * Double(y) / Double(H) - log(1.3) }
         }
-        let cap = e.max() ?? 0
+        let cap = known.max() ?? 0
         return (0..<H).map { y in Float(exp(min(cap, a + b * Double(y) / Double(H)))) }
     }
 
@@ -121,7 +181,7 @@ public enum HorizonSurvey {
     }
 
     /// A frame far dimmer than the brightest sky seen nearby has no sky in it (a tree fills it), so its row
-    /// fit is fitting bark. Gain is fixed, so level / exposure is radiance. The 0.15 factor tolerates
+    /// fit is fitting bark. Level / effective exposure is radiance. The 0.15 factor tolerates
     /// twilight's east–west gradient (the sunset side is several times brighter). Neighbouring frames within
     /// ±5 minutes are preferred; once the sweep outlives that window, fall back to the whole sweep.
     public static func skyFloor(for f: Frame, among all: [Frame]) -> Float {
@@ -131,7 +191,7 @@ public enum HorizonSurvey {
         }
         let nearby = radiance(within: 300)
         guard let ref = (nearby.isEmpty ? radiance(within: nil) : nearby).max() else { return 0 }
-        return Float(0.15 * ref * f.exposure)
+        return Float(0.15 * ref * f.effectiveExposure)
     }
 
     /// Sky mask (true = open sky):
@@ -139,42 +199,123 @@ public enum HorizonSurvey {
     /// - closed with a 0.5° disc: wires and thin branches are passable (stacking rejects them as they drift by),
     /// - opened with a 1° disc: a gap the telephoto can't see through isn't a gap,
     /// - only sky connected to the top of the frame counts (windows reflecting the sky are not sky).
-    public static func skyMask(_ f: Frame, floor: Float, cam: WideCameraModel = WideCameraModel()) -> [Bool] {
+    ///
+    /// At night (`nightSky` given) brightness relative to the frame's own rows stops working: house lights make
+    /// walls, doors and fences as bright as the skyglow or brighter, and they'd set the row envelope. Instead
+    /// sky is grown down from the top of the frame through pixels that are smooth (sky is noise and stars; lit
+    /// wood and foliage have grain), not clipped, not far below the open-sky reference, and only change
+    /// gradually from their neighbour — skyglow brightens smoothly towards the city, while the edge of a lit
+    /// wall or a dark tree is a step. A 3×3 median first takes out wires, so they don't stop the growth.
+    public static func skyMask(_ f: Frame, floor: Float, nightSky: Double? = nil, cam: WideCameraModel = WideCameraModel()) -> [Bool] {
         let W = f.width, H = f.height
         var m = [Bool](repeating: false, count: W * H)
-        for y in 0..<H {
-            let thr = min(0.55 * max(f.rowSky[y], floor), 0.92)
-            for x in 0..<W { m[y * W + x] = f.lum[y * W + x] > thr }
+        let clip = 0.92 - f.bias
+        if let ref = nightSky {
+            let lo = Float(0.45 * ref * f.effectiveExposure)
+            let M = median3(f)
+            let tex = texture(f, M)
+            var cand = [Bool](repeating: false, count: W * H)
+            for i in 0..<(W * H) where f.isValid(i) { cand[i] = M[i] > lo && M[i] < clip && tex[i] < 0.05 }
+            let step: Float = 0.85
+            var stack = [Int]()
+            for p in 0..<(W * H) where cand[p] && (p < W || !f.isValid(p - W)) && M[p] < Float(2.5 * ref * f.effectiveExposure) {
+                m[p] = true; stack.append(p)
+            }
+            while let p = stack.popLast() {
+                let x = p % W, y = p / W
+                for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] where nx >= 0 && ny >= 0 && nx < W && ny < H {
+                    let q = ny * W + nx
+                    guard cand[q], !m[q] else { continue }
+                    let r = M[q] / max(M[p], 1e-6)
+                    if r > step && r < 1 / step { m[q] = true; stack.append(q) }
+                }
+            }
+        } else {
+            for y in 0..<H {
+                let thr = min(0.55 * max(f.rowSky[y], floor), clip)
+                for x in 0..<W where f.isValid(y * W + x) { m[y * W + x] = f.lum[y * W + x] > thr }
+            }
         }
         let pxPerDeg = cam.focalPx * .pi / 180 / Double(binning)
         let rc = max(1, Int((0.25 * pxPerDeg).rounded())), ro = max(1, Int((0.5 * pxPerDeg).rounded()))
-        m = morph(m, W, H, rc, erode: false); m = morph(m, W, H, rc, erode: true)     // closing
-        m = morph(m, W, H, ro, erode: true); m = morph(m, W, H, ro, erode: false)     // opening
-        return connectedToTop(m, W, H)
+        let v = f.valid
+        m = morph(m, W, H, rc, erode: false, valid: v); m = morph(m, W, H, rc, erode: true, valid: v)     // closing
+        m = morph(m, W, H, ro, erode: true, valid: v); m = morph(m, W, H, ro, erode: false, valid: v)     // opening
+        return connectedToTop(m, W, H, valid: v)
+    }
+
+    /// 3×3 median over sensor pixels.
+    static func median3(_ f: Frame) -> [Float] {
+        let W = f.width, H = f.height
+        var o = [Float](repeating: 0, count: f.lum.count)
+        for y in 0..<H {
+            for x in 0..<W where f.isValid(y * W + x) {
+                var v = [Float](); v.reserveCapacity(9)
+                for j in max(0, y - 1)...min(H - 1, y + 1) {
+                    for i in max(0, x - 1)...min(W - 1, x + 1) where f.isValid(j * W + i) { v.append(f.lum[j * W + i]) }
+                }
+                v.sort(); o[y * W + x] = v[v.count / 2]
+            }
+        }
+        return o
+    }
+
+    /// Local roughness: RMS of the residual from a 3×3 mean, over a 3×3 window, relative to the level.
+    static func texture(_ f: Frame, _ L: [Float]) -> [Float] {
+        let W = f.width, H = f.height
+        func mean3(_ a: [Float]) -> [Float] {
+            var o = [Float](repeating: 0, count: a.count)
+            for y in 0..<H {
+                for x in 0..<W where f.isValid(y * W + x) {
+                    var s: Float = 0, n: Float = 0
+                    for j in max(0, y - 1)...min(H - 1, y + 1) {
+                        for i in max(0, x - 1)...min(W - 1, x + 1) where f.isValid(j * W + i) { s += a[j * W + i]; n += 1 }
+                    }
+                    o[y * W + x] = s / n
+                }
+            }
+            return o
+        }
+        let sm = mean3(L)
+        let r2 = (0..<L.count).map { (L[$0] - sm[$0]) * (L[$0] - sm[$0]) }
+        let v = mean3(r2)
+        return (0..<L.count).map { sqrt(v[$0]) / max(sm[$0], 1e-4) }
+    }
+
+    /// The night-sky reference radiance, or nil when this isn't a night sweep (twilight runs at gain 80).
+    /// Taken from the high pointings (alt ≥ 45°), which are mostly open sky.
+    public static func nightSky(_ frames: [Frame]) -> Double? {
+        guard frames.contains(where: { $0.gain >= nightGain }) else { return nil }
+        let high = frames.filter { $0.pointing.alt >= 45 }.compactMap(\.radiance).sorted()
+        return high.isEmpty ? nil : high[high.count / 2]
     }
 
     /// Classify every frame and merge them into a map, keeping any hand edits from `previous`.
     public static func buildMap(_ frames: [Frame], cam: WideCameraModel = WideCameraModel(), site: Site?, previous: HorizonMap?) -> HorizonMap {
         var acc = Accumulator(cam: cam, site: site)
         acc.keepManualEdits(from: previous)
+        let night = nightSky(frames)
         for f in frames {
-            let m = skyMask(f, floor: skyFloor(for: f, among: frames), cam: cam)
-            acc.add(mask: m, width: f.width, height: f.height, pointing: f.pointing)
+            acc.add(f, mask: skyMask(f, floor: skyFloor(for: f, among: frames), nightSky: night, cam: cam))
         }
         return acc.map
     }
 
-    static func morph(_ m: [Bool], _ W: Int, _ H: Int, _ r: Int, erode: Bool) -> [Bool] {
+    /// Binary dilation / erosion with a disc. Pixels off the canvas or outside the sensor take the centre
+    /// pixel's value (so the frame edge neither grows nor eats sky), and stay false in the output.
+    static func morph(_ m: [Bool], _ W: Int, _ H: Int, _ r: Int, erode: Bool, valid: [Bool]? = nil) -> [Bool] {
         var offs = [(Int, Int)]()
         for j in -r...r { for i in -r...r where i * i + j * j <= r * r { offs.append((i, j)) } }
         var out = [Bool](repeating: false, count: m.count)
         out.withUnsafeMutableBufferPointer { o in
             parallelRows(H) { y in
                 for x in 0..<W {
+                    if let valid, !valid[y * W + x] { continue }
                     var v = erode
                     for (i, j) in offs {
                         let xx = x + i, yy = y + j
-                        let s = (xx < 0 || yy < 0 || xx >= W || yy >= H) ? m[y * W + x] : m[yy * W + xx]
+                        let outside = xx < 0 || yy < 0 || xx >= W || yy >= H || !(valid?[yy * W + xx] ?? true)
+                        let s = outside ? m[y * W + x] : m[yy * W + xx]
                         if erode ? !s : s { v = !erode; break }
                     }
                     o[y * W + x] = v
@@ -184,10 +325,12 @@ public enum HorizonSurvey {
         return out
     }
 
-    static func connectedToTop(_ m: [Bool], _ W: Int, _ H: Int) -> [Bool] {
+    /// Keep sky reachable from the top of the frame. On a rotated canvas "the top" is every sensor pixel
+    /// whose upward neighbour is off the sensor.
+    static func connectedToTop(_ m: [Bool], _ W: Int, _ H: Int, valid: [Bool]? = nil) -> [Bool] {
         var out = [Bool](repeating: false, count: m.count)
-        var stack = (0..<W).filter { m[$0] }
-        for p in stack { out[p] = true }
+        var stack = [Int]()
+        for p in 0..<m.count where m[p] && (p < W || !(valid?[p - W] ?? true)) { stack.append(p); out[p] = true }
         while let p = stack.popLast() {
             let x = p % W, y = p / W
             for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] where nx >= 0 && ny >= 0 && nx < W && ny < H {
@@ -210,15 +353,19 @@ public enum HorizonSurvey {
             votes = [Double](repeating: 0, count: map.cells.count); weights = votes
         }
 
-        public mutating func add(mask: [Bool], width W: Int, height H: Int, pointing: AltAz) {
-            let b = Double(HorizonSurvey.binning)
+        /// `mask` is on the frame's upright canvas (see `Frame`); its roll is already undone.
+        public mutating func add(_ f: Frame, mask: [Bool]) {
+            let b = Double(HorizonSurvey.binning), W = f.width, H = f.height
+            var flat = cam; flat.rollDegrees = 0
+            let r = f.roll * .pi / 180, c = cos(r), s = sin(r)
+            let hw = Double(cam.width) / 2, hh = Double(cam.height) / 2
             for y in 0..<H {
-                for x in 0..<W {
-                    let px = (Double(x) + 0.5) * b, py = (Double(y) + 0.5) * b
-                    let h = cam.altAz(x: px, y: py, pointing: pointing)
+                for x in 0..<W where f.isValid(y * W + x) {
+                    let dx = (Double(x) + 0.5 - Double(W) / 2) * b, dy = (Double(y) + 0.5 - Double(H) / 2) * b
+                    let h = flat.altAz(x: hw + dx, y: hh + dy, pointing: f.pointing)
                     guard let i = map.index(alt: h.alt, az: h.az) else { continue }
-                    let r = hypot((px - Double(cam.width) / 2) / (Double(cam.width) / 2), (py - Double(cam.height) / 2) / (Double(cam.height) / 2))
-                    let w = pow(max(0.05, 1 - r), 2)
+                    let su = dx * c - dy * s, sv = -dx * s - dy * c          // where on the sensor this came from
+                    let w = pow(max(0.05, 1 - hypot(su / hw, sv / hh)), 2)
                     votes[i] += mask[y * W + x] ? w : 0
                     weights[i] += w
                 }
@@ -242,83 +389,190 @@ public enum HorizonSurvey {
         public var map: HorizonMap?
     }
 
+    /// Starting exposure (gain-80 seconds) from the Sun's altitude, so metering usually takes one probe:
+    /// ≈0.1 s just after sunset (measured 0.08–0.2 s at −1.5°), ≈100 s of night skyglow by −12°
+    /// (measured ≈0.08 / s at gain 400 under a suburban sky), log-linear in between.
+    public static func exposureGuess(sunAltitude h: Double) -> Double {
+        if h >= -1 { return 0.05 }
+        if h <= -12 { return 100 }
+        return 0.05 * pow(100 / 0.05, (-1 - h) / 11)
+    }
+
+    // MARK: Exposure control
+    //
+    // Exposure is tracked as one number, `effective` seconds at gain 80, and turned into (seconds, gain) by
+    // a ladder: twilight needs milliseconds at gain 80; the night sky (≈0.002 / s above the pedestal at gain
+    // 80) would need minutes, so past one second we switch to gain 400 (×37) and stay under 10 s.
+
+    public static let dayGain = 80, nightGain = 400
+    static let maxSeconds = 10.0, minEffective = 0.0003
+    static var maxEffective: Double { maxSeconds * gainFactor(nightGain) }
+    /// Aim for the sky (bias-subtracted, top of frame) to sit here: after 8×8 binning that's far above the
+    /// noise, leaves headroom for the brighter horizon, and keeps night exposures to a few seconds.
+    static let targetLevel: Float = 0.3
+
+    public static func setting(effective e: Double) -> (seconds: Double, gain: Int) {
+        if e <= 1 { return (max(minEffective, e), dayGain) }
+        return (min(maxSeconds, e / gainFactor(nightGain)), nightGain)
+    }
+
+    /// The sensor pedestal at a gain (≈0.0625 of full scale): a millisecond frame, median level.
+    static func measureBias(_ rig: SeestarRig, gain: Int) async throws -> Float {
+        let e = try await rig.expose(.wide, seconds: 0.001, gain: gain)
+        let d = e.cfa.data
+        return Stats.percentile(stride(from: 0, to: d.count, by: 37).map { d[$0] }, 0.5)
+    }
+
     /// Drive the full sweep: slew, expose, keep a reduced copy of each frame, then classify everything
-    /// together. Moves the arm. Best at twilight: bright, even sky with obstructions in silhouette.
-    public static func run(rig: SeestarRig, previous: HorizonMap?, saveFramesTo folder: URL? = nil,
-                           progress: @escaping @Sendable (Progress) -> Void) async throws -> HorizonMap {
+    /// together. Moves the arm. Works from twilight (silhouettes against a bright sky) into the night
+    /// (silhouettes against skyglow, at high gain). On an equatorial wedge each frame is de-rotated by the
+    /// parallactic angle at its pointing.
+    ///
+    /// Pipelined for speed: as soon as a shutter closes the arm heads for the next pointing while the 16 MB
+    /// frame downloads and is classified. So there are no in-place retries — each pointing gets its own
+    /// exposure predicted from the sky already measured nearby, and a frame that still clips is re-shot once
+    /// at the end.
+    ///
+    /// Every frame is also stitched into a `SkyPanorama`. With a `segmenter` the final map comes from
+    /// segmenting that panorama (much better at night, when lit walls are as bright as the sky); without one,
+    /// from the per-frame brightness classifier.
+    public struct Result: Sendable {
+        public var map: HorizonMap
+        public var panorama: SkyPanorama
+        public var segmented: Bool
+    }
+
+    public static func run(rig: SeestarRig, previous: HorizonMap?, saveFramesTo folder: URL? = nil, segmenter: SkySegmenter? = nil,
+                           progress: @escaping @Sendable (Progress) -> Void) async throws -> Result {
         let st = await rig.status()
         guard let site = st.site else { throw AlpacaError.badResponse("telescope did not report its site") }
         let points = plan()
+        let polar = rig.polarAligned
         var frames = [Frame]()
-        var exposure = 0.02
+        var biases = [Int: Float]()
+        func bias(_ gain: Int) async throws -> Float {
+            if let b = biases[gain] { return b }
+            let b = try await measureBias(rig, gain: gain)
+            biases[gain] = b
+            return b
+        }
         if let folder { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
-        // Pre-flight: one adaptive probe frame. A sweep started in daylight can't find any sky — every frame
-        // would classify as open sky and poison the map — so refuse to move the arm for 15 minutes pointlessly.
-        try await preflight(rig, to: points[0], site: site)
-        for (k, p) in points.enumerated() {
-            try Task.checkCancellation()
-            progress(Progress(index: k, total: points.count, message: String(format: "Slewing to %.0f° %@", p.alt, Astro.compass(p.az)), map: nil))
-            try await rig.slew(to: Astro.equatorial(p, site: site, date: Date()))
-            try await rig.waitWhileSlewing()
-            var frame: Frame? = nil, raw: RigExposure? = nil
-            for _ in 0..<4 {
-                progress(Progress(index: k, total: points.count, message: String(format: "Exposing %.3f s", exposure), map: nil))
-                let start = Date()
-                let e = try await rig.expose(.wide, seconds: exposure, gain: 80)
-                let now = await rig.status()   // where the mount actually is, not where we asked it to go
-                let f = Frame(cfa: e.cfa, pointing: AltAz(alt: now.altitude ?? p.alt, az: now.azimuth ?? p.az), exposure: exposure, time: start)
-                frame = f; raw = e
-                if f.p97 > 0.97, exposure > 0.0003 { exposure *= 0.4; continue }            // sky clipped
-                let ref = frames.compactMap { $0.radiance }.last
-                if ref == nil, f.p97 < 0.35, exposure < 4 { exposure *= min(4, 0.7 / Double(max(f.p97, 0.01))); continue }
-                break
+        func goTo(_ p: AltAz) async throws { try await rig.slew(to: Astro.equatorial(p, site: site, date: Date())) }
+
+        // Pre-flight at the first (high, open-sky) pointing: refuses daylight, which would classify every frame
+        // as open sky and poison the map, and finds the starting exposure — four decades apart between dusk and night.
+        progress(Progress(index: 0, total: points.count, message: "Metering the sky", map: nil))
+        try await rig.waitWhileSlewing(startDelay: 0)   // the driver refuses a GoTo while anything is still moving
+        try await goTo(points[0])
+        try await rig.waitWhileSlewing()
+        let metered = try await preflight(rig, guess: exposureGuess(sunAltitude: Astro.sunAltitude(site: site, date: Date())), bias: bias)
+
+        /// Exposure for a pointing: aim the sky there at `targetLevel`, using the radiance of the nearest frame
+        /// that showed real sky — among the last three minutes' frames, since twilight darkens fast.
+        func exposure(for p: AltAz, at now: Date) -> Double {
+            let sky = frames.filter { f in f.radiance != nil && f.skyLevel > 2 * skyFloor(for: f, among: frames) }
+            let recent = sky.filter { now.timeIntervalSince($0.time) < 180 }
+            func dist(_ f: Frame) -> Double {
+                let a = f.pointing.alt * .pi / 180, b = p.alt * .pi / 180, dz = (f.pointing.az - p.az) * .pi / 180
+                return acos(max(-1, min(1, sin(a) * sin(b) + cos(a) * cos(b) * cos(dz))))
             }
-            guard let f = frame, let e = raw else { continue }
-            // A frame that's still clipped after shortening can't be classified — its "sky" is sensor
-            // saturation everywhere. Keep it out of the map (it's still worth saving for inspection).
-            if f.p97 > 0.97 {
-                if let folder {
-                    var hdr = e.header
-                    hdr.set("MNT-ALT", f.pointing.alt, comment: "mount altitude, degrees")
-                    hdr.set("MNT-AZ", f.pointing.az, comment: "mount azimuth, degrees")
-                    try? FITS.write(e.cfa, header: hdr, to: folder.appendingPathComponent(String(format: "horizon_%02d.fits", k)), depth: .uint16)
+            guard let near = (recent.isEmpty ? sky : recent).min(by: { dist($0) < dist($1) }), let r = near.radiance, r > 0 else { return metered }
+            return min(maxEffective, max(minEffective, Double(targetLevel) / r))
+        }
+
+        var acc = Accumulator(site: site)
+        acc.keepManualEdits(from: previous)
+        var pano = SkyPanorama()
+        var queue: [(k: Int, p: AltAz, forced: Double?)] = points.enumerated().map { ($0.offset, $0.element, nil) }
+        var retried = Set<Int>()
+        var i = 0, slewStarted = Date.distantPast
+        while i < queue.count {
+            try Task.checkCancellation()
+            let (k, p, forced) = queue[i]
+            try await rig.waitWhileSlewing(startDelay: max(0, 1 - Date().timeIntervalSince(slewStarted)))
+            let effective = forced ?? exposure(for: p, at: Date())
+            let (sec, gain) = setting(effective: effective)
+            let bz = try await bias(gain)
+            progress(Progress(index: k, total: points.count, message: String(format: "Exposing %.3f s at gain %d", sec, gain), map: nil))
+            let pending = try await rig.startExposure(.wide, seconds: sec, gain: gain)
+            // Shutter closed: move on while this frame downloads.
+            if i + 1 < queue.count {
+                let n = queue[i + 1].p
+                progress(Progress(index: k + 1, total: points.count, message: String(format: "Slewing to %.0f° %@", n.alt, Astro.compass(n.az)), map: nil))
+                try await goTo(n); slewStarted = Date()
+            }
+            let e: RigExposure
+            do { e = try await rig.download(pending) } catch AlpacaError.staleImage {
+                // The driver never produced this frame. The arm has moved on; come back for it at the end.
+                i += 1
+                if retried.insert(k).inserted {
+                    queue.append((k, p, effective))
+                    if i == queue.count - 1 { try await goTo(p); slewStarted = Date() }
                 }
-                progress(Progress(index: k + 1, total: points.count, message: String(format: "Point %d: sky still saturated — skipped", k + 1), map: nil))
+                progress(Progress(index: k + 1, total: points.count, message: String(format: "Point %d: camera returned a stale image — will retry", k + 1), map: nil))
                 continue
             }
-            frames.append(f)
-            // Only frames that really contain sky steer the exposure; a tree filling the view must not.
-            if f.p97 < 0.97, f.p97 > 2 * skyFloor(for: f, among: frames) { exposure *= 0.7 / Double(max(f.p97, 0.05)) }
+            let s = pending.status   // where the mount was during the exposure, not where we asked it to go
+            let at = AltAz(alt: s.altitude ?? p.alt, az: s.azimuth ?? p.az)
+            let roll = polar ? -Astro.parallacticAngle(at, latitude: site.latitude) : 0
+            let f = Frame(cfa: e.cfa, pointing: at, exposure: sec, time: pending.start, gain: gain, bias: bz, roll: roll)
             if let folder {
                 var hdr = e.header
                 hdr.set("MNT-ALT", f.pointing.alt, comment: "mount altitude, degrees")
                 hdr.set("MNT-AZ", f.pointing.az, comment: "mount azimuth, degrees")
+                hdr.set("MNT-ROLL", f.roll, comment: "image roll vs horizon, degrees (CCW)")
+                hdr.set("BIASLVL", Double(f.bias), comment: "sensor pedestal, 0-1")
                 try? FITS.write(e.cfa, header: hdr, to: folder.appendingPathComponent(String(format: "horizon_%02d.fits", k)), depth: .uint16)
             }
-            let preview = buildMap(frames, site: site, previous: previous)
-            progress(Progress(index: k + 1, total: points.count, message: "Mapped \(k + 1) of \(points.count)", map: preview))
+            i += 1
+            // A clipped frame can't be classified — its "sky" is sensor saturation everywhere. Keep it out of
+            // the map and try once more, much shorter, at the end of the sweep.
+            if f.saturated {
+                if effective > minEffective, retried.insert(k).inserted {
+                    queue.append((k, p, max(minEffective, effective * 0.25)))
+                    if i == queue.count - 1 { try await goTo(p); slewStarted = Date() }   // nothing else was queued to slew to
+                    progress(Progress(index: k + 1, total: points.count, message: String(format: "Point %d: sky saturated — will retry shorter", k + 1), map: nil))
+                } else {
+                    progress(Progress(index: k + 1, total: points.count, message: String(format: "Point %d: sky still saturated — skipped", k + 1), map: nil))
+                }
+                continue
+            }
+            frames.append(f)
+            pano.add(cfa: e.cfa, pointing: at, roll: roll, effectiveExposure: f.effectiveExposure, bias: bz)
+            // Preview: classify just the new frame against what's known so far (the final map redoes all of them).
+            acc.add(f, mask: skyMask(f, floor: skyFloor(for: f, among: frames), nightSky: nightSky(frames)))
+            progress(Progress(index: k + 1, total: points.count, message: "Mapped \(frames.count) of \(points.count)", map: acc.map))
         }
-        return buildMap(frames, site: site, previous: previous)
+        if let segmenter {
+            progress(Progress(index: points.count, total: points.count, message: "Recognising sky in the panorama", map: nil))
+            let r = try pano.classify(segmenter: segmenter, site: site, previous: previous)
+            return Result(map: r.map, panorama: pano, segmented: true)
+        }
+        return Result(map: buildMap(frames, site: site, previous: previous), panorama: pano, segmented: false)
     }
 
-    /// One adaptive wide-angle probe at the sweep's first pointing. Throws when even the shortest exposure
-    /// clips, i.e. the sky is daylight-bright and a silhouette survey can't work.
-    static func preflight(_ rig: SeestarRig, to p: AltAz, site: Site) async throws {
-        try await rig.slew(to: Astro.equatorial(p, site: site, date: Date()))
-        try await rig.waitWhileSlewing()
-        var exposure = 0.02
-        var clipped = true
-        for _ in 0..<4 {
-            let e = try await rig.expose(.wide, seconds: exposure, gain: 80)
+    /// Adaptive wide-angle probes where the arm points now; returns the effective exposure that puts the sky
+    /// near `targetLevel`. Throws when even the shortest exposure clips, i.e. the sky is daylight-bright and a
+    /// silhouette survey can't work.
+    static func preflight(_ rig: SeestarRig, guess: Double, bias: (Int) async throws -> Float) async throws -> Double {
+        var effective = guess
+        for _ in 0..<8 {
+            let (sec, gain) = setting(effective: effective)
+            let bz = try await bias(gain)
+            let e = try await rig.expose(.wide, seconds: sec, gain: gain)
             let d = e.cfa.data
-            let p97 = Stats.percentile(Array(d.enumerated().filter { $0.offset % 17 == 0 }.map(\.element)), 0.97)
-            clipped = p97 > 0.97
-            if !clipped { return }
-            if exposure <= 0.0003 { break }
-            exposure *= 0.4
+            let p97 = Stats.percentile(stride(from: 0, to: d.count, by: 17).map { d[$0] }, 0.97)   // nearly all sky up here
+            if p97 > 0.97 {
+                if effective <= minEffective {
+                    throw AlpacaError.badResponse("The sky is still saturated at the shortest exposure — it's too bright to survey. Run the horizon sweep after sunset.")
+                }
+                effective = max(minEffective, effective * 0.3); continue
+            }
+            let level = p97 - bz
+            let want = effective * Double(targetLevel / max(level, 0.002))
+            if (0.5 * Double(targetLevel)...0.97).contains(Double(level)) || effective >= maxEffective { return min(maxEffective, max(minEffective, want)) }
+            effective = min(maxEffective, max(minEffective, min(effective * 30, want)))
         }
-        if clipped {
-            throw AlpacaError.badResponse("The sky is still saturated at the shortest exposure — it's too bright to survey. Run the horizon sweep at twilight.")
-        }
+        return effective
     }
 }

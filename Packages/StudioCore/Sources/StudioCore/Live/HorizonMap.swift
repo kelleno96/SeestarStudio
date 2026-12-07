@@ -46,6 +46,18 @@ public struct HorizonMap: Codable, Sendable, Equatable {
         if isManual { manual[i] = q }
     }
 
+    /// Hand edit: paint a disc `radius` degrees across as clear or blocked. Painted cells survive re-mapping.
+    public mutating func paint(alt: Double, az: Double, radius: Double, clear: Bool) {
+        for da in stride(from: -radius, through: radius, by: resolution) {
+            let a = alt + da
+            guard a >= 0, a < 90 else { continue }
+            let c = max(0.05, cos(a * .pi / 180)), span = radius / c
+            for dz in stride(from: -span, through: span, by: resolution) where da * da + pow(dz * c, 2) <= radius * radius {
+                set(alt: a, az: az + dz, clear: clear ? 1 : 0, manual: true)
+            }
+        }
+    }
+
     public var coverage: Double { Double(cells.lazy.filter { $0 != Self.unknown }.count) / Double(cells.count) }
 
     /// Is a field of view of `radius` degrees around this direction clear? Samples a small disc and requires

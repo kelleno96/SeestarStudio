@@ -57,12 +57,18 @@ reprojected onto one canvas, background-matched and blended.
 Put the Seestar in "Seestar Alpaca" mode on the same Wi-Fi as the Mac and connect from **Live control**.
 This is the one part of the app that moves the hardware; every motion command is explicit.
 
-- **Horizon map** — *Sky map & plan* sweeps the whole sky with the wide-angle camera (≈27 frames,
-  10–15 min, best at twilight) and classifies each frame into clear sky vs trees/roof/pole, building an
-  alt/az grid of clear-sky fractions for your exact spot. Anything the classifier gets wrong can be
-  painted by hand; hand edits survive re-mapping. A pre-flight probe refuses to start the sweep in
-  daylight. The map is also exportable as the classic per-degree horizon profile, and frames can be
-  reduced offline with `studio-cli horizon`.
+- **Horizon map** — *Sky map & plan* sweeps the whole sky with the wide-angle camera (26 frames,
+  about 5 minutes, twilight or night; alt-az or equatorial wedge), stitches the frames into one alt/az
+  panorama and segments it into sky vs trees/roof/walls/fences, building an alt/az grid of clear-sky
+  fractions for your exact spot. Exposure adapts per frame (gain 400 past one second at night). The
+  panorama is shown in the app and you can paint fixes directly on it; hand edits survive re-mapping,
+  and *Rebuild from last sweep* re-maps saved frames without moving the arm. A pre-flight probe
+  refuses to start the sweep in daylight. The map is also exportable as the classic per-degree
+  horizon profile; `studio-cli skymap` rebuilds one offline from a saved sweep.
+  Sky recognition uses NVIDIA's SegFormer-B2 (ADE20K) weights, which are **not** part of this
+  project: the app downloads them once from Hugging Face (≈110 MB) and they're under NVIDIA's
+  non-commercial license (see License below). Without them it falls back to a brightness classifier
+  that's fine at twilight but weak at night.
 - **Night plan** — schedules tonight's targets into blocks that only image them while they're above
   15° *and* in surveyed clear sky, greedy "use each window before you lose it" scheduling, with
   slew + centring time accounted for and an optional "keep clear of the Moon" gate.
@@ -85,9 +91,14 @@ Engine code lives in `Packages/StudioCore` (pure Swift + Metal, no dependencies)
 MIT — see [LICENSE](LICENSE). Bundled catalogue data stays under its own licenses
 (OpenNGC is CC BY-SA 4.0; details at the bottom of LICENSE).
 
+The optional sky-recognition model is not included and not covered by the MIT license: it's
+NVIDIA's SegFormer-B2 (ADE20K) checkpoint, downloaded by the app from Hugging Face on first use and
+governed by the [NVIDIA Source Code License for SegFormer](https://github.com/NVlabs/SegFormer/blob/master/LICENSE),
+which permits **non-commercial use only**. The code that runs it (`SkySegmenter.swift`) is MIT.
+
 ## Credits
 
 Tycho-2 catalogue (Høg et al. 2000, via CDS/VizieR) · OpenNGC by Mattia Verga (CC BY-SA 4.0) ·
 constellation lines & star names from d3-celestial by Olaf Frohn (BSD-3) · Sky survey tiles: DSS colour
 survey via the ESA Sky tile service (skies.esac.esa.int), cached locally · Sky viewer built on
-aladin.js. Catalogues are rebuilt with `Tools/build_catalogs.py`.
+aladin.js · Sky recognition: SegFormer (Xie et al. 2021, NVIDIA). Catalogues are rebuilt with `Tools/build_catalogs.py`.

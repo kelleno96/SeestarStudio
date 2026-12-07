@@ -74,6 +74,16 @@ public enum Astro {
         return SkyCoord(ra: norm360(lst(date, longitude: site.longitude) - ha), dec: dec / d2r)
     }
 
+    /// Parallactic angle at a horizontal direction: the angle from the direction of the celestial pole to the
+    /// zenith, positive west of the meridian. An equatorially mounted camera keeps its axes on RA/Dec, so its
+    /// image is rolled by this much against the horizon.
+    public static func parallacticAngle(_ h: AltAz, latitude: Double) -> Double {
+        let alt = h.alt * d2r, az = h.az * d2r, lat = latitude * d2r
+        let dec = asin(max(-1, min(1, sin(alt) * sin(lat) + cos(alt) * cos(lat) * cos(az))))
+        let ha = atan2(-sin(az) * cos(alt), sin(alt) * cos(lat) - cos(alt) * sin(lat) * cos(az))
+        return atan2(sin(ha), tan(lat) * cos(dec) - sin(dec) * cos(ha)) / d2r
+    }
+
     /// Low-precision Sun position (good to ~0.01°).
     public static func sun(_ d: Date) -> SkyCoord {
         let n = julianDate(d) - 2451545.0

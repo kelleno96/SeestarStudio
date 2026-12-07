@@ -7,9 +7,12 @@ public enum AlpacaError: Error, LocalizedError, Sendable {
     case http(Int, String)
     case device(Int, String)          // ASCOM error number + message
     case badResponse(String)
+    /// The camera kept handing back the previous exposure's image.
+    case staleImage
 
     public var errorDescription: String? {
         switch self {
+        case .staleImage: return "The camera kept returning the previous image"
         case .http(let code, let body): return "Telescope returned HTTP \(code): \(body.prefix(200))"
         case .device(let n, let msg): return msg.isEmpty ? "Telescope error \(n)" : msg
         case .badResponse(let s): return "Unexpected reply from telescope: \(s)"
