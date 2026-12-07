@@ -40,6 +40,18 @@ if args.count > 2 && args[1] == "live" {
                 print("parsed:", DarkInfo.from(d.url).map { "\($0.exposure)s \($0.temperature)C gain \($0.gain ?? -1)" } ?? "nil")
                 exit(0)
             }
+            if args[2] == "survey" {   // live survey <outdir>: the full horizon sweep
+                let out = URL(fileURLWithPath: args[3])
+                try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+                let mapURL = out.appendingPathComponent("horizon.json")
+                let map = try await HorizonSurvey.run(rig: rig, previous: HorizonMap.load(mapURL), saveFramesTo: out) { p in
+                    print(String(format: "[%d/%d] %@", p.index, p.total, p.message))
+                }
+                try map.save(mapURL)
+                let prof = map.horizonProfile()
+                print(String(format: "coverage %.1f%%", map.coverage * 100))
+                print("horizon every 15°:", stride(from: 0, to: 360, by: 15).map { "\($0)°:\(Int(prof[$0].rounded()))" }.joined(separator: " "))
+            }
             await rig.disconnect()
         } catch { print("error: \(error.localizedDescription)") }
     }

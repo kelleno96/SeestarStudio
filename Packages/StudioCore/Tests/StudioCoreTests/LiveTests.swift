@@ -159,6 +159,24 @@ final class PlannerTests: XCTestCase {
     }
 }
 
+final class RigStatusTests: XCTestCase {
+    /// In equatorial mode the parked pose points at the pole (altitude ≈ −latitude), not −90°,
+    /// so AtHome is what marks the arm folded there.
+    func testArmClosedCoversEquatorialPark() {
+        var equatorialPark = RigStatus()
+        equatorialPark.atHome = true
+        equatorialPark.altitude = -37.36
+        XCTAssertTrue(equatorialPark.armClosed)
+        var altAzPark = RigStatus()
+        altAzPark.altitude = -89.9
+        XCTAssertTrue(altAzPark.armClosed)
+        var open = RigStatus()
+        open.altitude = 45; open.azimuth = 180
+        XCTAssertFalse(open.armClosed)
+        XCTAssertFalse(RigStatus().armClosed)          // nothing reported yet
+    }
+}
+
 final class MoonPlanTests: XCTestCase {
     /// A target sitting on a full moon must not be scheduled while moon avoidance is on, and must be
     /// when it's off. Uses the same full-moon instant the phase test pins down.

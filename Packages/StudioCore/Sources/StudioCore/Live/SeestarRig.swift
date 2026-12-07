@@ -26,8 +26,10 @@ public struct RigStatus: Sendable, Equatable {
     public var updated = Date()
     public init() {}
 
-    /// The arm reports about −90° altitude when folded, whatever AtPark says.
-    public var armClosed: Bool { (altitude ?? 0) < -80 }
+    /// Folded. In alt-az mode the arm points ~−90° up when parked; in equatorial mode the parked pose is
+    /// the pole (altitude ≈ −latitude), so AtHome is the reliable signal there — the driver keeps it true
+    /// only while folded, even though AtPark stays false.
+    public var armClosed: Bool { atHome == true || (altitude ?? 0) < -80 }
 }
 
 public struct RigExposure: Sendable {
