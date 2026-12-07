@@ -11,10 +11,11 @@ final class PlanRunner {
     enum State: Equatable { case idle, running, closing, finished(String) }
 
     enum FilterMode: String, CaseIterable, Codable, Identifiable {
-        case current, ircut, lp, lpThenIR
+        case byTarget, current, ircut, lp, lpThenIR
         var id: String { rawValue }
         var label: String {
             switch self {
+            case .byTarget: "By target (LP for nebulae)"
             case .current: "Leave as is"
             case .ircut: "IR-cut"
             case .lp: "LP (light pollution)"
@@ -26,7 +27,7 @@ final class PlanRunner {
     struct Settings: Equatable, Codable {
         var exposure: Double = 15
         var gain: Int = 200                  // what the Seestar itself uses, and what your dark library is shot at
-        var filterMode: FilterMode = .ircut
+        var filterMode: FilterMode = .byTarget
         var lpHours: Double = 3              // with .lpThenIR: hours of LP from the start of the run
         var autoDarks = true                 // shoot darks when the sensor leaves the temperature range of your darks
         var darkFrames = 10
@@ -55,14 +56,16 @@ final class PlanRunner {
     var knownDarks: [DarkInfo] = []
     private var darksWanted: Double?  // sensor temperature that triggered a dark set
     private var filterIndex: Int?
+    private var runTargets: [String: PlanTarget] = [:]
 
     static func loadSettings() -> Settings {
         UserDefaults.standard.data(forKey: "planRunSettings").flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? Settings()
     }
 
     /// The filter the run wants at a given moment (nil = leave whatever is in).
-    func wantedFilter(at d: Date) -> String? {
+    func wantedFilter(at d: Date, target: PlanTarget? = nil) -> String? {
         switch settings.filterMode {
+        case .byTarget: target?.filter ?? "IR"
         case .current: nil
         case .ircut: "IR"
         case .lp: "LP"
@@ -111,6 +114,7 @@ final class PlanRunner {
                                                                reason: "Running the night plan on the telescope")
         live.note("Plan started: \(plan.blocks.count) block\(plan.blocks.count == 1 ? "" : "s"), arm closes at \(Fmt.time(plan.end))")
         let coords = Dictionary(targets.map { ($0.name, $0.coord) }, uniquingKeysWith: { a, _ in a })
+        runTargets = Dictionary(targets.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
         task = Task {
             var outcome = "Plan finished"
             do {
@@ -190,7 +194,7 @@ final class PlanRunner {
                 continue
             }
             guard let coord = coords[block.target] else { throw AlpacaError.badResponse("no coordinates for \(block.target)") }
-            try await applyFilter(rig)
+            try await applyFilter(rig, target: runTargets[block.target])
             if let t = darksWanted {
                 try await takeDarks(rig, temperature: t)
                 needsRecentre = currentTarget != nil       // a few minutes passed; check we're still on target
@@ -235,9 +239,9 @@ final class PlanRunner {
     }
 
     /// Put in the filter the plan wants now.
-    private func applyFilter(_ rig: SeestarRig) async throws {
+    private func applyFilter(_ rig: SeestarRig, target: PlanTarget?) async throws {
         if filterIndex == nil { filterIndex = await rig.currentFilter(); filterName = filterIndex.flatMap(rig.filterName) }
-        guard let want = wantedFilter(at: Date()), let idx = rig.filterIndex(want), idx != filterIndex else { return }
+        guard let want = wantedFilter(at: Date(), target: target), let idx = rig.filterIndex(want), idx != filterIndex else { return }
         activity = "Switching to the \(want) filter"
         live.note("Switching to the \(want == "IR" ? "IR-cut" : want) filter")
         try await rig.setFilter(idx)

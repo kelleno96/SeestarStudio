@@ -4,9 +4,11 @@ public struct PlanTarget: Codable, Sendable, Hashable, Identifiable {
     public var name: String
     public var coord: SkyCoord
     public var wantedMinutes: Double            // how much integration you'd like tonight
+    /// Filter that suits it: "LP" (dual-band, for emission and planetary nebulae) or "IR" (IR-cut, broadband).
+    public var filter: String?
     public var id: String { name }
-    public init(name: String, coord: SkyCoord, wantedMinutes: Double = 120) {
-        self.name = name; self.coord = coord; self.wantedMinutes = wantedMinutes
+    public init(name: String, coord: SkyCoord, wantedMinutes: Double = 120, filter: String? = nil) {
+        self.name = name; self.coord = coord; self.wantedMinutes = wantedMinutes; self.filter = filter
     }
 }
 
@@ -70,38 +72,57 @@ public enum NightPlanner {
         return (start, end)
     }
 
-    public static func plan(targets: [PlanTarget], site: Site, horizon: HorizonMap?, now: Date = Date(),
-                            options o: Options = Options()) -> NightPlan {
+    /// The night's time grid: `n` steps of `o.step` from `start`.
+    public struct Grid: Sendable {
+        public var start: Date, end: Date, n: Int, step: TimeInterval
+        /// Moon position & illumination at each step's midpoint.
+        public var moon: [(coord: SkyCoord, lit: Double)]
+        public func mid(_ i: Int) -> Date { start.addingTimeInterval((Double(i) + 0.5) * step) }
+    }
+
+    public static func grid(site: Site, now: Date, options o: Options) -> Grid {
         var (start, end) = nightBounds(site: site, now: now, sunAltitude: o.duskSunAltitude)
         if let e = o.endAt { end = max(start, min(end, e)) }
         let n = max(1, Int(end.timeIntervalSince(start) / o.step))
-        // Moon position & illumination per step, for the optional moon-avoidance gate.
-        var moon = [(coord: SkyCoord, lit: Double)]()
-        if o.avoidMoon {
-            for i in 0..<n {
-                let d = start.addingTimeInterval((Double(i) + 0.5) * o.step)
-                moon.append((Astro.moon(d), Astro.moonIllumination(d)))
-            }
+        let moon = (0..<n).map { i -> (coord: SkyCoord, lit: Double) in
+            let d = start.addingTimeInterval((Double(i) + 0.5) * o.step)
+            return (Astro.moon(d), Astro.moonIllumination(d))
         }
-        var vis = [String: [Double]]()
-        var alts = [String: [Double]]()
-        for t in targets {
-            var v = [Double](), a = [Double]()
-            for i in 0..<n {
-                let h = Astro.altAz(t.coord, site: site, date: start.addingTimeInterval((Double(i) + 0.5) * o.step))
-                a.append(h.alt)
-                if h.alt < o.minAltitude { v.append(0); continue }
-                if o.avoidMoon {
-                    let m = moon[i]
-                    if m.lit >= o.moonIllumination, m.coord.separation(t.coord) < o.moonSeparation { v.append(0); continue }
-                }
-                v.append(horizon?.visibility(h, radius: o.fieldRadius) ?? 1)
-            }
-            vis[t.name] = v; alts[t.name] = a
-        }
+        return Grid(start: start, end: end, n: n, step: o.step, moon: moon)
+    }
 
-        // Greedy: at each step keep the current target while it stays clear and still wants time; otherwise
-        // pick the clear target whose window closes soonest (use it before you lose it), then the higher one.
+    /// Per step: how clear the target's field is (0 below `minAltitude`, behind something, or — with
+    /// `avoidMoon` — next to a bright Moon), and its altitude.
+    public static func visibility(_ c: SkyCoord, site: Site, horizon: HorizonMap?, grid g: Grid, options o: Options) -> (clear: [Double], alt: [Double]) {
+        var v = [Double](), a = [Double]()
+        v.reserveCapacity(g.n); a.reserveCapacity(g.n)
+        for i in 0..<g.n {
+            let h = Astro.altAz(c, site: site, date: g.mid(i))
+            a.append(h.alt)
+            if h.alt < o.minAltitude { v.append(0); continue }
+            if o.avoidMoon, g.moon[i].lit >= o.moonIllumination, g.moon[i].coord.separation(c) < o.moonSeparation { v.append(0); continue }
+            v.append(horizon?.visibility(h, radius: o.fieldRadius) ?? 1)
+        }
+        return (v, a)
+    }
+
+    public static func plan(targets: [PlanTarget], site: Site, horizon: HorizonMap?, now: Date = Date(),
+                            options o: Options = Options()) -> NightPlan {
+        let g = grid(site: site, now: now, options: o)
+        var vis = [String: [Double]](), alts = [String: [Double]]()
+        for t in targets {
+            let r = visibility(t.coord, site: site, horizon: horizon, grid: g, options: o)
+            vis[t.name] = r.clear; alts[t.name] = r.alt
+        }
+        let blocks = schedule(targets: targets, vis: vis, alts: alts, grid: g, options: o)
+        return NightPlan(site: site, start: g.start, end: g.end, step: o.step, minClear: o.minClear, visibility: vis, blocks: blocks)
+    }
+
+    /// Greedy: at each step keep the current target while it stays clear and still wants time; otherwise
+    /// pick the clear target whose window closes soonest (use it before you lose it), then the higher one.
+    public static func schedule(targets: [PlanTarget], vis: [String: [Double]], alts: [String: [Double]], grid g: Grid,
+                                options o: Options) -> [PlanBlock] {
+        let n = g.n, start = g.start
         var got = [String: Double]()
         let wanted = Dictionary(targets.map { ($0.name, $0.wantedMinutes) }, uniquingKeysWith: { a, _ in a })
         var blocks = [PlanBlock]()
@@ -141,6 +162,6 @@ public enum NightPlanner {
             if settleSteps == 0 { got[pick.name, default: 0] += o.step / 60 }
         }
         close(at: n)
-        return NightPlan(site: site, start: start, end: end, step: o.step, minClear: o.minClear, visibility: vis, blocks: blocks)
+        return blocks
     }
 }

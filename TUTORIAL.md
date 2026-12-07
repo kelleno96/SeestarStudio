@@ -96,8 +96,18 @@ the stitched **Panorama** with the map laid over it.
 
 ## Part 6 — Plan the night (obstruction-aware)
 
-On the same page, **Tonight's targets**: type any catalogue name ("M 31", "NGC 7000") or pick from
-what's already in your library, and set how much integration time you'd like per target.
+On the same page, **Tonight's targets** has two modes.
+
+**Auto** (the default) picks for you: objects that look good through a Seestar — the classics (M42,
+M31, the Pleiades…), big emission nebulae that shine through the light-pollution filter, frame-filling
+bright galaxies — that stay in clear sky from *your* spot for long stretches tonight, and it fills the
+night with them. Choose how to share the night: **Deep** (a few targets, hours each), **Balanced**,
+or **Variety**. Each pick says why it was chosen, when it's scheduled and which filter it gets. The
+Moon is taken into account (a bright Moon nearby counts against galaxies far more than against
+nebulae shot through the LP filter). **Copy to my list** turns the picks into an editable list.
+
+**My list**: type any catalogue name ("M 31", "NGC 7000") or pick from what's already in your
+library, and set how much integration time you'd like per target.
 
 The plan fills dusk-to-dawn with imaging blocks, but only while each target is:
 
@@ -122,7 +132,8 @@ blocked, scheduling it only once the Moon has moved away.
 Still on *Sky map & plan*, the **Run the plan** card:
 
 1. Set sub length and gain (gain 200 matches the Seestar's own darks — see below).
-2. Pick the filter mode: leave as is, IR-cut, LP, or **LP, then IR-cut** (LP for the first hours for
+2. Pick the filter mode: **By target** (the default — LP for emission and planetary nebulae, IR-cut
+   for galaxies, clusters and reflection nebulae), leave as is, IR-cut, LP, or **LP, then IR-cut** (LP for the first hours for
    hydrogen targets, then IR-cut — set how many hours).
 
 The plan already accounts for ~3 minutes of slew + plate-solve centring after each target switch,

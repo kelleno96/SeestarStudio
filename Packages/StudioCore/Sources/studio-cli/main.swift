@@ -62,6 +62,22 @@ if args.count > 2 && args[1] == "live" {
     exit(0)
 }
 
+// `studio-cli autoplan <horizon.json> <lat> <lon> [deep|balanced|many] [hours-from-now]` — tonight's automatic picks.
+if args.count > 4 && args[1] == "autoplan" {
+    let map = HorizonMap.load(URL(fileURLWithPath: args[2]))
+    let site = Site(latitude: Double(args[3])!, longitude: Double(args[4])!)
+    let variety = args.count > 5 ? (AutoPlanner.Variety(rawValue: args[5]) ?? .balanced) : .balanced
+    let now = Date().addingTimeInterval((args.count > 6 ? Double(args[6]) ?? 0 : 0) * 3600)
+    let t0 = Date()
+    let r = AutoPlanner.plan(site: site, horizon: map, now: now, variety: variety)
+    let f = DateFormatter(); f.dateFormat = "HH:mm"
+    print(String(format: "Moon %.0f%% lit", Astro.moonIllumination(r.plan.start) * 100))
+    print(String(format: "%@ plan %@–%@ in %.2fs", variety.label, f.string(from: r.plan.start), f.string(from: r.plan.end), Date().timeIntervalSince(t0)))
+    for p in r.picks { print(String(format: "  %-44@ q %.2f  %4.0f min  %@  [%@]", p.title as NSString, p.quality, p.minutes, p.kind, p.why)) }
+    for b in r.plan.blocks { print("  \(f.string(from: b.start))–\(f.string(from: b.end))  \(b.target)") }
+    exit(0)
+}
+
 // `studio-cli skymodel install <file>` — verify and install a local copy of the segmentation weights.
 if args.count > 3 && args[1] == "skymodel" && args[2] == "install" {
     try SkyModel.install(from: URL(fileURLWithPath: args[3]))

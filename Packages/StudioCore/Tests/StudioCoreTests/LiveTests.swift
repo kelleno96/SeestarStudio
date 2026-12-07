@@ -372,4 +372,41 @@ final class DarkNeedTests: XCTestCase {
         let t = try SafeTensors(url: url).floats("a.weight")
         XCTAssertEqual(t.shape, [2, 2]); XCTAssertEqual(t.values, [1, 2, 3, 4])
     }
+
+    func testAutoPlannerQualityAndFilters() {
+        let cat = Catalogs.shared.deepSky
+        func obj(_ n: String) -> DeepSkyObject { cat.first { $0.n == n }! }
+        let m42 = AutoPlanner.quality(obj("NGC 1976")).0, faint = AutoPlanner.quality(obj("IC 4")).0
+        XCTAssertGreaterThan(m42, 1.2); XCTAssertLessThan(faint, 0.25)
+        XCTAssertEqual(AutoPlanner.preferredFilter(for: obj("NGC 7000")), "LP")
+        XCTAssertEqual(AutoPlanner.preferredFilter(for: obj("NGC 224")), "IR")
+        XCTAssertEqual(AutoPlanner.preferredFilter(for: obj("NGC 1432")), "IR")       // Pleiades haze is reflection
+        // A bright Moon close by hurts a galaxy more than an emission nebula.
+        let g = AutoPlanner.quality(obj("NGC 891"), moonLit: 0.9, moonSeparation: 10).0 / AutoPlanner.quality(obj("NGC 891")).0
+        let e = AutoPlanner.quality(obj("NGC 7000"), moonLit: 0.9, moonSeparation: 10).0 / AutoPlanner.quality(obj("NGC 7000")).0
+        XCTAssertLessThan(g, e)
+    }
+
+    /// With the whole southern half of the sky blocked, every scheduled minute must be in clear (northern) sky,
+    /// and every pick gets a worthwhile stretch.
+    func testAutoPlannerAvoidsBlockedSky() {
+        var map = HorizonMap()
+        for alt in stride(from: 0.25, to: 90, by: 0.5) { for az in stride(from: 0.25, to: 360, by: 0.5) {
+            map.set(alt: alt, az: az, clear: (az > 90 && az < 270) ? 0 : 1)
+        } }
+        let site = Site(latitude: 37.34, longitude: -121.64)
+        let now = ISO8601DateFormatter().date(from: "2026-12-07T03:00:00Z")!
+        let r = AutoPlanner.plan(site: site, horizon: map, now: now, variety: .balanced)
+        XCTAssertFalse(r.picks.isEmpty)
+        for b in r.plan.blocks {
+            let c = r.targets.first { $0.name == b.target }!.coord
+            var t = b.start.addingTimeInterval(240)          // past the settle
+            while t < b.end {
+                let h = Astro.altAz(c, site: site, date: t)
+                XCTAssert(h.az <= 90.5 || h.az >= 269.5, "\(b.target) at az \(h.az)")
+                t = t.addingTimeInterval(600)
+            }
+        }
+        for p in r.picks { XCTAssertGreaterThanOrEqual(p.minutes, 60, p.title) }
+    }
 }

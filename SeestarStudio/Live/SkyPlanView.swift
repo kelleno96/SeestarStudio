@@ -5,6 +5,12 @@ import StudioCore
 struct SkyPlanView: View {
     @Environment(AppModel.self) private var model
     @State private var targets: [PlanTarget] = PlanStore.load()
+    /// Auto mode: the app picks good-looking targets that stay in clear sky, and fills the night with them.
+    @State private var autoMode = UserDefaults.standard.object(forKey: "planAuto") as? Bool ?? true
+    @State private var variety = AutoPlanner.Variety(rawValue: UserDefaults.standard.string(forKey: "planVariety") ?? "") ?? .balanced
+    @State private var picks: [AutoPlanner.Pick] = []
+    /// What the chart, timeline and runner work from: the auto picks or your own list.
+    var activeTargets: [PlanTarget] { autoMode ? picks.map(\.target) : targets }
     @State private var plan: NightPlan?
     @State private var paint: AllSkyChart.Paint = .off
     @State private var query = ""
@@ -23,7 +29,7 @@ struct SkyPlanView: View {
                 Text("Sky map & plan").font(.largeTitle.weight(.bold))
                 HStack(alignment: .top, spacing: 20) {
                     VStack(alignment: .leading, spacing: 10) {
-                        AllSkyChart(map: live.horizon, plan: plan, targets: targets, time: time, selected: selected,
+                        AllSkyChart(map: live.horizon, plan: plan, targets: activeTargets, time: time, selected: selected,
                                     scope: live.status, paint: paint, hover: $hover) { edited in
                             live.horizon = edited
                         } onPaintEnded: {
@@ -36,7 +42,7 @@ struct SkyPlanView: View {
                         .overlay(alignment: .bottomLeading) { hoverReadout }
                         legend
                         if let plan { timeControls(plan) }
-                        if let plan, let sel = selected, let t = targets.first(where: { $0.name == sel }) {
+                        if let plan, let sel = selected, let t = activeTargets.first(where: { $0.name == sel }) {
                             SelectedTargetInfo(target: t, plan: plan, time: time, horizon: live.horizon) { selected = nil }
                         }
                     }
@@ -65,26 +71,38 @@ struct SkyPlanView: View {
                     }
                     .card()
                 }
-                RunPlanCard(plan: plan, targets: targets)
+                RunPlanCard(plan: plan, targets: activeTargets)
                 if let plan = model.runner.isActive ? model.runner.plan : plan {
-                    TimelineCard(plan: plan, targets: targets, time: $time, selected: $selected)
+                    TimelineCard(plan: plan, targets: activeTargets, time: $time, selected: $selected)
                 }
             }
             .padding(28)
         }
-        .task(id: PlanKey(targets: targets, mapStamp: live.horizon?.cells.hashValue ?? 0, site: site, avoidMoon: avoidMoon)) { await replan() }
+        .task(id: PlanKey(targets: targets, mapStamp: live.horizon?.cells.hashValue ?? 0, site: site, avoidMoon: avoidMoon,
+                          auto: autoMode, variety: variety)) { await replan() }
         .onChange(of: targets) { PlanStore.save(targets) }
+        .onChange(of: autoMode) { UserDefaults.standard.set(autoMode, forKey: "planAuto") }
+        .onChange(of: variety) { UserDefaults.standard.set(variety.rawValue, forKey: "planVariety") }
         .onChange(of: avoidMoon) { UserDefaults.standard.set(avoidMoon, forKey: "planAvoidMoon") }
     }
 
-    struct PlanKey: Equatable { var targets: [PlanTarget]; var mapStamp: Int; var site: Site?; var avoidMoon: Bool }
+    struct PlanKey: Equatable {
+        var targets: [PlanTarget]; var mapStamp: Int; var site: Site?; var avoidMoon: Bool
+        var auto: Bool; var variety: AutoPlanner.Variety
+    }
 
     func replan() async {
         guard let site else { plan = nil; return }
-        let t = targets, map = model.live.horizon
+        let t = targets, map = model.live.horizon, auto = autoMode, v = variety
         var o = NightPlanner.Options(); o.avoidMoon = avoidMoon
-        let p = await Task.detached(priority: .userInitiated) { NightPlanner.plan(targets: t, site: site, horizon: map, options: o) }.value
-        plan = p
+        let (p, pk) = await Task.detached(priority: .userInitiated) { () -> (NightPlan, [AutoPlanner.Pick]) in
+            if auto {
+                let r = AutoPlanner.plan(site: site, horizon: map, options: o, variety: v)
+                return (r.plan, r.picks)
+            }
+            return (NightPlanner.plan(targets: t, site: site, horizon: map, options: o), [])
+        }.value
+        plan = p; picks = pk
         if time < p.start || time > p.end { time = Date() >= p.start && Date() <= p.end ? Date() : p.start }
         // Testing hooks: `-planSelect "M 42" -planHour 1.5` (hours after the plan starts)
         if let sel = UserDefaults.standard.string(forKey: "planSelect"), selected == nil { selected = sel }
@@ -216,7 +234,91 @@ struct SkyPlanView: View {
 
     var targetsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Tonight's targets").font(.headline)
+            HStack {
+                Text("Tonight's targets").font(.headline)
+                Spacer()
+                Picker("Mode", selection: $autoMode) {
+                    Text("Auto").tag(true)
+                    Text("My list").tag(false)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+            if autoMode { autoSection } else { manualSection }
+            Toggle("Keep clear of the Moon", isOn: $avoidMoon)
+                .help("Skip a target while the Moon is within 30° of it and more than 40 % lit — the bright sky washes out faint targets.")
+            if avoidMoon {
+                Text("Targets within 30° of a Moon brighter than 40 % are treated as blocked until it moves away.")
+                    .font(.caption).foregroundStyle(Theme.muted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
+    }
+
+    /// The app's own picks: good-looking on a Seestar, in clear sky for long stretches, filling the night.
+    @ViewBuilder var autoSection: some View {
+        Picker("Share the night", selection: $variety) {
+            ForEach(AutoPlanner.Variety.allCases) { Text($0.label).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        Text(varietyBlurb)
+        .font(.caption).foregroundStyle(Theme.muted)
+        if model.live.horizon == nil {
+            Text("No sky map yet — picks assume a clear horizon above 25°. Map your sky first for picks that dodge your trees.")
+                .font(.caption).foregroundStyle(Theme.warm).fixedSize(horizontal: false, vertical: true)
+        }
+        if picks.isEmpty {
+            Text("Nothing good stays in clear sky long enough tonight.").font(.caption).foregroundStyle(Theme.muted)
+        }
+        ForEach(picks) { p in
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline) {
+                    Circle().fill(selected == p.target.name ? Theme.accent : Color.clear).frame(width: 7, height: 7)
+                    Text(p.title).font(.callout.weight(.medium)).lineLimit(1)
+                    Spacer()
+                    if let f = p.target.filter {
+                        Text(f == "LP" ? "LP" : "IR-cut").font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 4).stroke(Theme.faint))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    Text(Fmt.duration(p.minutes * 60)).font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
+                }
+                Text([p.kind, windowText(p.target.name)].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(Theme.muted).padding(.leading, 15)
+                if !p.why.isEmpty {
+                    Text(p.why).font(.caption2).foregroundStyle(Theme.faint).padding(.leading, 15)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { selected = selected == p.target.name ? nil : p.target.name }
+        }
+        if !picks.isEmpty {
+            Button("Copy to my list") {
+                targets = picks.map(\.target)
+                autoMode = false
+            }
+            .help("Switch to your own list, starting from these picks.")
+        }
+    }
+
+    var varietyBlurb: String {
+        switch variety {
+        case .deep: "A few targets, hours each — the deepest pictures."
+        case .balanced: "Four or five targets, two to three hours each."
+        case .many: "Lots of targets, about an hour and a half each."
+        }
+    }
+
+    /// "21:10–02:40" for a target's scheduled blocks.
+    func windowText(_ name: String) -> String {
+        guard let plan else { return "" }
+        let b = plan.blocks.filter { $0.target == name }
+        guard let first = b.first, let last = b.last else { return "" }
+        return "\(Fmt.time(first.start))–\(Fmt.time(last.end))"
+    }
+
+    @ViewBuilder var manualSection: some View {
             HStack {
                 TextField("Add a target: M 31, NGC 7000…", text: $query).textFieldStyle(.roundedBorder)
                     .onSubmit(addQuery)
@@ -249,15 +351,6 @@ struct SkyPlanView: View {
                         .buttonStyle(.plain).foregroundStyle(Theme.faint)
                 }
             }
-            Toggle("Keep clear of the Moon", isOn: $avoidMoon)
-                .help("Skip a target while the Moon is within 30° of it and more than 40 % lit — the bright sky washes out faint targets.")
-            if avoidMoon {
-                Text("Targets within 30° of a Moon brighter than 40 % are treated as blocked until it moves away.")
-                    .font(.caption).foregroundStyle(Theme.muted)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
     }
 
     func addQuery() { add(query); query = "" }
@@ -268,7 +361,7 @@ struct SkyPlanView: View {
         if let t = model.targets.first(where: { $0.name.caseInsensitiveCompare(q) == .orderedSame }), let ra = t.ra, let dec = t.dec {
             targets.append(PlanTarget(name: t.name, coord: SkyCoord(ra: ra, dec: dec)))
         } else if let o = Catalogs.shared.resolve(q) {
-            targets.append(PlanTarget(name: o.displayName, coord: o.coord))
+            targets.append(PlanTarget(name: o.displayName, coord: o.coord, filter: AutoPlanner.preferredFilter(for: o)))
         } else {
             model.errorMessage = "Couldn't find “\(q)” in the catalogue or your library."
         }
