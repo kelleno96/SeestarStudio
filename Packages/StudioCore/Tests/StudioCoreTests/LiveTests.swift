@@ -410,3 +410,79 @@ final class DarkNeedTests: XCTestCase {
         for p in r.picks { XCTAssertGreaterThanOrEqual(p.minutes, 60, p.title) }
     }
 }
+
+final class FramingTests: XCTestCase {
+    func testTangentRoundTrip() {
+        let c = SkyCoord(ra: 10.68, dec: 41.27)
+        let p = Framing.offset(c, east: 0.9, north: -0.4)
+        let t = Framing.tangent(p, about: c)
+        XCTAssertEqual(t.east, 0.9, accuracy: 1e-9); XCTAssertEqual(t.north, -0.4, accuracy: 1e-9)
+        XCTAssertGreaterThan(p.ra, c.ra, "east is increasing RA")
+    }
+
+    /// One frame is one panel; 2×2 is four; 1.5 across is two.
+    func testPanelLayout() {
+        let c = SkyCoord(ra: 10.68, dec: 41.27)
+        XCTAssertEqual(Framing().panels(c, frameAngle: 0).count, 1)
+        XCTAssertEqual(Framing(angle: 30).panels(c, frameAngle: 30).count, 1)
+        XCTAssertEqual(Framing(width: 2, height: 2).panels(c, frameAngle: 0).count, 4)
+        XCTAssertEqual(Framing(width: 1.5, height: 1).panels(c, frameAngle: 0).count, 2)
+        // Panels follow the picture's turn: a turned 2 × 2 is still four panels, and the turn is reported.
+        XCTAssertEqual(Framing(angle: 45, width: 2, height: 2).panels(c, frameAngle: 0).count, 4)
+        XCTAssertEqual(Framing(angle: 45).misalignment(frameAngle: 0), 45, accuracy: 1e-9)
+        XCTAssertEqual(Framing(angle: 170).misalignment(frameAngle: 0), 10, accuracy: 1e-9)
+        // 2×2 panels are spaced less than a frame apart (they overlap) but more than the stacker's panel radius.
+        let p = Framing(width: 2, height: 2).panels(c, frameAngle: 0)
+        let d = p[0].separation(p[1])
+        XCTAssertLessThan(d, Framing.fieldShort / 60); XCTAssertGreaterThan(d, Framing.fieldShort / 60 * 0.5)
+        // A shifted picture moves the aim.
+        let t = PlanTarget(name: "x", coord: c, framing: Framing(offsetEast: 30))
+        XCTAssertEqual(t.aim.separation(c), 0.5, accuracy: 0.01)
+    }
+
+    /// On alt-az the frame turns with the parallactic angle; on the wedge it stays on north.
+    func testFrameAngle() {
+        let site = Site(latitude: 37.34, longitude: -121.64)
+        let d = ISO8601DateFormatter().date(from: "2026-12-09T05:00:00Z")!
+        let c = SkyCoord(ra: 10.68, dec: 41.27)
+        XCTAssertEqual(Framing.frameAngle(c, site: site, date: d, equatorial: true), 0)
+        let q = Framing.frameAngle(c, site: site, date: d, equatorial: false)
+        XCTAssertEqual(q, Astro.parallacticAngle(Astro.altAz(c, site: site, date: d), latitude: site.latitude), accuracy: 1e-9)
+    }
+}
+
+final class TonightTests: XCTestCase {
+    /// Objects come back best first, one per field, and with the southern sky blocked nothing southern is clear.
+    func testTonightRespectsHorizon() {
+        var map = HorizonMap()
+        for alt in stride(from: 0.25, to: 90, by: 0.5) { for az in stride(from: 0.25, to: 360, by: 0.5) {
+            map.set(alt: alt, az: az, clear: (az > 90 && az < 270) ? 0 : 1)
+        } }
+        let site = Site(latitude: 37.34, longitude: -121.64)
+        let now = ISO8601DateFormatter().date(from: "2026-12-09T04:00:00Z")!
+        let t = Tonight.compute(site: site, horizon: map, now: now)
+        XCTAssertFalse(t.objects.isEmpty)
+        XCTAssertEqual(t.objects.map(\.score), t.objects.map(\.score).sorted(by: >))
+        for o in t.objects.prefix(40) {
+            for i in 0..<t.grid.n where o.clear[i] >= Float(t.minClear) {
+                let h = Astro.altAz(o.coord, site: site, date: t.grid.mid(i))
+                XCTAssertFalse(h.az > 92 && h.az < 268, "\(o.name) clear at az \(h.az)")
+            }
+        }
+        for (i, a) in t.objects.enumerated() { for b in t.objects[(i + 1)...].prefix(50) {
+            XCTAssertGreaterThanOrEqual(a.coord.separation(b.coord), 0.6)
+        } }
+        let mid = t.grid.mid(t.grid.n / 2)
+        XCTAssertTrue(t.clear(at: mid).allSatisfy { $0.isClear(t.step(at: mid)!, minClear: t.minClear) })
+    }
+
+    /// A pick spelt differently from the catalogue ("M 31" vs "M31") stays on the plan under your name.
+    func testPinnedSurvivesDedup() {
+        let site = Site(latitude: 37.34, longitude: -121.64)
+        let now = ISO8601DateFormatter().date(from: "2026-12-09T04:00:00Z")!
+        let m31 = PlanTarget(name: "M 31", coord: SkyCoord(ra: 10.68, dec: 41.27))
+        let r = AutoPlanner.plan(site: site, horizon: nil, now: now, pinned: [m31])
+        XCTAssertTrue(r.picks.contains { $0.target.name == "M 31" })
+        XCTAssertFalse(r.picks.contains { $0.target.name == "M31" })
+    }
+}

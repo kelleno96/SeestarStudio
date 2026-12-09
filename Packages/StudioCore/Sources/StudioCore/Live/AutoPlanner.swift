@@ -137,40 +137,45 @@ public enum AutoPlanner {
 
     // MARK: Choosing
 
-    /// Choose and schedule tonight's targets. `pinned` targets (already in your list) are always included.
+    /// Display name, common name and size for an object ("M31", "Andromeda Galaxy", 178′).
+    public static func describe(_ o: DeepSkyObject) -> (name: String, common: String?, size: Double?) {
+        (o.M.map { "M\($0)" } ?? o.n, showpieces[o.n]?.name ?? o.c, showpieces[o.n]?.size ?? o.a)
+    }
+
+    /// Choose and schedule tonight's targets. `pinned` targets (already in your list) are always included,
+    /// and the rest of the night is filled around them. Pass `tonight` when it's already been computed.
     public static func plan(site: Site, horizon: HorizonMap?, now: Date = Date(), options o: NightPlanner.Options = .init(),
                             variety: Variety = .balanced, pinned: [PlanTarget] = [],
-                            catalog: [DeepSkyObject] = Catalogs.shared.deepSky) -> Result {
+                            catalog: [DeepSkyObject] = Catalogs.shared.deepSky, tonight: Tonight? = nil) -> Result {
         var o = o
         o.minAltitude = max(o.minAltitude, 25)          // pretty pictures need some altitude
-        let g = NightPlanner.grid(site: site, now: now, options: o)
-        let lit = g.moon.map(\.lit).max() ?? 0
+        let night = tonight ?? Tonight.compute(site: site, horizon: horizon, now: now, options: o, catalog: catalog, minQuality: 0.25)
+        let g = night.grid
 
-        // Candidates: decent looks, rises high enough from here at all.
+        // Candidates: decent looks and a worthwhile clear stretch tonight (already one per field).
         struct Cand { var target: PlanTarget; var object: DeepSkyObject?; var q: Double; var why: String; var clear: [Double]; var alt: [Double] }
-        var cands = [Cand]()
-        for obj in catalog where obj.de > site.latitude - 90 + o.minAltitude {
-            let sep = g.moon.map { $0.coord.separation(obj.coord) }.min() ?? 180
-            let (q, why) = quality(obj, moonLit: lit, moonSeparation: sep)
-            guard q >= 0.25 else { continue }
-            let v = NightPlanner.visibility(obj.coord, site: site, horizon: horizon, grid: g, options: o)
-            let clearMin = Double(v.clear.filter { $0 >= o.minClear }.count) * o.step / 60
-            guard clearMin >= variety.minMinutes else { continue }
-            let name = obj.M.map { "M\($0)" } ?? obj.n
-            cands.append(Cand(target: PlanTarget(name: name, coord: obj.coord, wantedMinutes: variety.capMinutes,
-                                                 filter: preferredFilter(for: obj)),
-                              object: obj, q: q, why: why, clear: v.clear, alt: v.alt))
+        var cands: [Cand] = night.objects.prefix(400).compactMap { t in
+            guard t.quality >= 0.25, t.clearMinutes >= variety.minMinutes else { return nil }
+            return Cand(target: PlanTarget(name: t.name, coord: t.coord, wantedMinutes: variety.capMinutes, filter: t.filter),
+                        object: t.object, q: t.quality, why: t.why, clear: t.clear.map(Double.init), alt: t.alt.map(Double.init))
         }
+        // Your picks: one already among the candidates (perhaps spelt "M 31") takes its place under your name.
         for p in pinned where !cands.contains(where: { $0.target.name == p.name }) {
-            let v = NightPlanner.visibility(p.coord, site: site, horizon: horizon, grid: g, options: o)
-            cands.append(Cand(target: PlanTarget(name: p.name, coord: p.coord, wantedMinutes: variety.capMinutes, filter: p.filter),
-                              object: nil, q: 1, why: "your pick", clear: v.clear, alt: v.alt))
+            if p.framing == nil, let k = cands.firstIndex(where: { $0.target.coord.separation(p.coord) < 0.6 }) {
+                cands[k].target.name = p.name
+                if let f = p.filter { cands[k].target.filter = f }
+                continue
+            }
+            // A framed (or mosaic) pick needs its whole picture clear; it replaces the catalogue entry.
+            if let k = cands.firstIndex(where: { $0.target.coord.separation(p.coord) < 0.6 }) { cands.remove(at: k) }
+            let v = NightPlanner.visibility(p.aim, site: site, horizon: horizon, grid: g, options: o, radius: p.fieldRadius)
+            let obj = Catalogs.shared.resolve(p.name).flatMap { $0.coord.separation(p.coord) < 0.6 ? $0 : nil }
+            cands.append(Cand(target: PlanTarget(name: p.name, coord: p.coord, wantedMinutes: variety.capMinutes, filter: p.filter,
+                                                 framing: p.framing),
+                              object: obj, q: obj.map { quality($0).0 } ?? 1, why: "your pick", clear: v.clear, alt: v.alt))
         }
-        // Strongest first; keep one entry per field (M42 vs M43, NGC 7000 vs IC 5070 …).
         cands.sort { $0.q > $1.q }
-        var dedup = [Cand]()
-        for c in cands where !dedup.contains(where: { $0.target.coord.separation(c.target.coord) < 0.6 }) { dedup.append(c) }
-        cands = Array(dedup.prefix(250))
+        cands = Array(cands.prefix(250))
 
         var vis = [String: [Double]](), alts = [String: [Double]](), q = [String: Double]()
         for c in cands { vis[c.target.name] = c.clear; alts[c.target.name] = c.alt; q[c.target.name] = c.q }
@@ -230,9 +235,9 @@ public enum AutoPlanner {
             let minutes = best.filter { $0.target == t.name }.reduce(0) { $0 + $1.minutes }
             var target = t; target.wantedMinutes = max(30, (minutes / 30).rounded(.up) * 30)
             let o = c.object
-            let common = o.flatMap { showpieces[$0.n]?.name ?? $0.c }
-            let title = common.map { "\(t.name) — \($0)" } ?? t.name
-            let size = o.flatMap { showpieces[$0.n]?.size ?? $0.a }
+            let info = o.map(describe)
+            let title = info?.common.map { "\(t.name) — \($0)" } ?? t.name
+            let size = info?.size
             let kind = [o?.typeName, size.map { String(format: "%.0f′", $0) }].compactMap { $0 }.joined(separator: " · ")
             return Pick(target: target, object: o, title: title, kind: kind, quality: c.q, why: c.why, minutes: minutes)
         }

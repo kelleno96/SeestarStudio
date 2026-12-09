@@ -68,6 +68,9 @@ final class LiveModel {
 
     // MARK: Connection
 
+    /// Is the scope on an equatorial wedge? Remembered from the last connection, for framing offline.
+    var equatorialMount: Bool { rig?.polarAligned ?? UserDefaults.standard.bool(forKey: "mountEquatorial") }
+
     func connect() {
         guard phase != .connecting, phase != .connected else { return }
         phase = .connecting
@@ -84,6 +87,7 @@ final class LiveModel {
                 do {
                     try await r.connect()
                     rig = r; rigName = r.name; filterNames = r.filterNames; host = server.host
+                    UserDefaults.standard.set(r.polarAligned, forKey: "mountEquatorial")   // plan mode frames targets offline too
                     UserDefaults.standard.set(server.host, forKey: "alpacaHost")
                     UserDefaults.standard.set(server.port, forKey: "alpacaPort")
                     phase = .connected

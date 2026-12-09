@@ -96,36 +96,53 @@ the stitched **Panorama** with the map laid over it.
 
 ## Part 6 — Plan the night (obstruction-aware)
 
-On the same page, **Tonight's targets** has two modes.
+*Sky map & plan* opens on **Tonight**: how long it's dark, the Moon, how much of your sky above 25° is
+open, and what's planned. Everything on the page follows one clock — the **night bar** under the
+header. Drag it (or press play) and the chart, lists and details all move through the night with it.
+The bar shades twilight, shows when the Moon is up, and draws each scheduled block in its target's colour.
 
-**Auto** (the default) picks for you: objects that look good through a Seestar — the classics (M42,
-M31, the Pleiades…), big emission nebulae that shine through the light-pollution filter, frame-filling
-bright galaxies — that stay in clear sky from *your* spot for long stretches tonight, and it fills the
-night with them. Choose how to share the night: **Deep** (a few targets, hours each), **Balanced**,
-or **Variety**. Each pick says why it was chosen, when it's scheduled and which filter it gets. The
-Moon is taken into account (a bright Moon nearby counts against galaxies far more than against
-nebulae shot through the LP filter). **Copy to my list** turns the picks into an editable list.
+**The sky chart** looks straight up from the scope: the real sky (stars and constellations) turning
+through the night, your trees and roofs as a dark silhouette in front of it, and — as green dots —
+the best objects that are in clear sky *at that moment* (hollow when something's in the way).
+Planned targets are drawn with their paths for the night: solid where clear, dashed where blocked,
+with a band over the scheduled stretch. The buttons top-right switch stars, suggestions and paths.
 
-**My list**: type any catalogue name ("M 31", "NGC 7000") or pick from what's already in your
-library, and set how much integration time you'd like per target.
+**Discover** answers "what should I image?":
 
-The plan fills dusk-to-dawn with imaging blocks, but only while each target is:
+- **Best tonight** — everything that looks good on a Seestar and gets real clear time from *your*
+  spot, with a DSS picture of each, its type, size, filter, and a strip showing when it's clear.
+- **Clear at 23:40** — what's in clear sky at the night bar's time and how long it stays clear.
+  Scrub the bar to see what opens up later in the night.
+- Filter by nebulae / galaxies / clusters / planetaries, or search ("Veil", "M 31", "globular").
+- **+** adds it to the plan. Pictures come from the CDS sky survey (only catalogue coordinates
+  are sent) and are cached, so they keep working offline.
 
-- above 15° altitude, and
-- in surveyed clear sky (the horizon map is consulted per target, per 5-minute step).
+Click anything (in a list or on the chart) for its **details**: a real picture with the Seestar frame
+drawn the way it'll lie on the sky, an altitude chart for the night with the height of whatever is
+in its direction (you can watch it sink behind the tree), its clear stretches, peak, Moon distance and
+schedule, plus **Add to plan** and **Go to now**.
 
-Read the chart:
+**Framing and mosaics.** Drag the picture to re-centre, turn it, and set the size to 1, 1.5 or 2
+panels each way — 2 × 2 is a four-panel mosaic. On alt-az the frame turns with the sky (it's drawn
+as it lies at the chosen time); on the equatorial wedge it stays lined up with north. **Match scope**
+lines the picture up with the camera so the panels tile it exactly; **Fit object** sizes it to hold a
+big object such as M 31. Framing something puts it on your plan. The planner then checks the whole
+mosaic, not just the centre, against your trees.
 
-- Each target's path across the night is drawn; green segments are clear sky, red means "up but
-  behind something".
-- Drag the time slider (or press play) to scrub through the night.
-- Click a target to select it: its scheduled blocks, clear windows, peak altitude and current Moon
-  separation appear below the chart.
-- The timeline underneath shows every target's row — scheduled blocks, and clear vs blocked stretches.
+**Plan** lists tonight's targets in order, each with its colour, windows, time and filter.
 
-The Moon is drawn on the chart and its distance from the selected target is shown. Tick **Keep
-clear of the Moon** and the plan treats any target within 30° of a Moon brighter than 40 % as
-blocked, scheduling it only once the Moon has moved away.
+- **Fill the night for me** (on by default) adds good targets around your own picks whenever the sky
+  is free. Choose **Deep** (a few targets, hours each), **Balanced** or **Variety**. Suggestions can
+  be kept (pinned) or skipped for tonight; **Keep all** pins the lot.
+- With it off, the plan is exactly your picks; set how much time you'd like for each.
+- **Keep clear of the Moon** treats any target within 30° of a Moon brighter than 40 % as blocked.
+
+The plan only images a target while it's above the altitude floor and its whole field is in surveyed
+clear sky (checked every 5 minutes). The **Schedule** card below shows every target's row — scheduled
+blocks, and clear vs blocked stretches.
+
+**Your sky** (at the bottom) holds the sky-map tools from Part 5: re-map, rebuild, the panorama, and
+the Paint clear / Paint blocked brushes, which work on the chart above too.
 
 ## Part 7 — Run it unattended
 
@@ -135,6 +152,9 @@ Still on *Sky map & plan*, the **Run the plan** card:
 2. Pick the filter mode: **By target** (the default — LP for emission and planetary nebulae, IR-cut
    for galaxies, clusters and reflection nebulae), leave as is, IR-cut, LP, or **LP, then IR-cut** (LP for the first hours for
    hydrogen targets, then IR-cut — set how many hours).
+
+A mosaic target moves round its panels, 10 minutes on each, re-centring each time; its frames are
+saved as a mosaic session, so **Build mosaic** stitches them later.
 
 The plan already accounts for ~3 minutes of slew + plate-solve centring after each target switch,
 so the integration times it promises are the times you'll actually get.

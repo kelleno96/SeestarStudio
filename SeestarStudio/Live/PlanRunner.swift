@@ -57,6 +57,15 @@ final class PlanRunner {
     private var darksWanted: Double?  // sensor temperature that triggered a dark set
     private var filterIndex: Int?
     private var runTargets: [String: PlanTarget] = [:]
+    /// Mosaic targets: their panel centres (fixed at the first visit), the panel being shot and since when.
+    private var mosaicPanels: [String: [SkyCoord]] = [:]
+    private var panelIndex: [String: Int] = [:]
+    private var panelSince: Date?
+    private var currentPanel: Int?
+    /// How long each mosaic panel is shot before moving to the next; panels take turns all night.
+    static let panelDwell: TimeInterval = 10 * 60
+    /// "M31 · panel 2 of 4" while shooting a mosaic.
+    var panelLabel: String?
 
     static func loadSettings() -> Settings {
         UserDefaults.standard.data(forKey: "planRunSettings").flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? Settings()
@@ -113,7 +122,8 @@ final class PlanRunner {
         sleepActivity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated],
                                                                reason: "Running the night plan on the telescope")
         live.note("Plan started: \(plan.blocks.count) block\(plan.blocks.count == 1 ? "" : "s"), arm closes at \(Fmt.time(plan.end))")
-        let coords = Dictionary(targets.map { ($0.name, $0.coord) }, uniquingKeysWith: { a, _ in a })
+        let coords = Dictionary(targets.map { ($0.name, $0.aim) }, uniquingKeysWith: { a, _ in a })
+        mosaicPanels = [:]; panelIndex = [:]; panelSince = nil; currentPanel = nil; panelLabel = nil
         runTargets = Dictionary(targets.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
         task = Task {
             var outcome = "Plan finished"
@@ -193,23 +203,36 @@ final class PlanRunner {
                 try await Task.sleep(for: .seconds(min(30, max(1, next.start.timeIntervalSinceNow))))
                 continue
             }
-            guard let coord = coords[block.target] else { throw AlpacaError.badResponse("no coordinates for \(block.target)") }
+            guard var coord = coords[block.target] else { throw AlpacaError.badResponse("no coordinates for \(block.target)") }
+            // A mosaic moves round its panels, a few minutes on each.
+            var panel: Int? = nil
+            if let panels = panels(for: block.target, rig: rig), panels.count > 1 {
+                var k = panelIndex[block.target] ?? 0
+                if currentTarget == block.target, let since = panelSince, Date().timeIntervalSince(since) >= Self.panelDwell {
+                    k = (k + 1) % panels.count
+                }
+                panelIndex[block.target] = k
+                panel = k; coord = panels[k]
+                panelLabel = "\(block.target) · panel \(k + 1) of \(panels.count)"
+            } else { panelLabel = nil }
             try await applyFilter(rig, target: runTargets[block.target])
             if let t = darksWanted {
                 try await takeDarks(rig, temperature: t)
                 needsRecentre = currentTarget != nil       // a few minutes passed; check we're still on target
             }
-            if currentTarget != block.target {
-                activity = "Slewing to \(block.target)"
-                live.note("Slewing to \(block.target)")
+            if currentTarget != block.target || currentPanel != panel {
+                let what = panelLabel ?? block.target
+                activity = "Slewing to \(what)"
+                live.note("Slewing to \(what)")
                 try await rig.slew(to: coord)
                 try await rig.waitWhileSlewing()
                 try await rig.ensureTracking()
                 try await Task.sleep(for: .seconds(3))      // let the mount settle before the first sub
-                try await centre(rig, on: coord, name: block.target)
-                currentTarget = block.target
+                try await centre(rig, on: coord, name: what)
+                currentTarget = block.target; currentPanel = panel; panelSince = Date()
                 needsRecentre = false
-                live.note("On \(block.target) until \(Fmt.time(block.end))")
+                live.note(panel == nil ? "On \(block.target) until \(Fmt.time(block.end))"
+                                       : "On \(what) for \(Int(Self.panelDwell / 60)) min")
             } else if needsRecentre {
                 try await centre(rig, on: coord, name: block.target)
                 needsRecentre = false
@@ -225,8 +248,8 @@ final class PlanRunner {
                 consecutiveFailures = 0
                 // The camera can't expose while we're downloading, so start the next sub right away and do
                 // the saving, preview and plate-solve check in parallel with it.
-                let target = block.target
-                Task { await self.process(e, target: target, coord: coord) }
+                let target = block.target, c = coord
+                Task { await self.process(e, target: target, coord: c, panel: panel) }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -273,17 +296,17 @@ final class PlanRunner {
     }
 
     /// Save one frame to the library, show it, and check it's still on target. Runs alongside the next exposure.
-    private func process(_ e: RigExposure, target: String, coord: SkyCoord) async {
+    private func process(_ e: RigExposure, target: String, coord: SkyCoord, panel: Int?) async {
         let frame = await Task.detached(priority: .userInitiated) { LiveModel.makeFrame(e, .telephoto) }.value
         live.lastFrame = frame
         if frame.looksBlank { live.note("Blank frame from the camera — skipped", error: true); return }
         let thumb = frame.preview.flatMap { ImageExport.jpegData($0, quality: 0.7) }
         let lib = library()
         do {
-            let url = try await Task.detached(priority: .userInitiated) { try lib.addLiveFrame(e, target: target, thumbnail: thumb) }.value
+            let url = try await Task.detached(priority: .userInitiated) { try lib.addLiveFrame(e, target: target, mosaic: panel != nil, thumbnail: thumb) }.value
             framesSaved += 1; framesByTarget[target, default: 0] += 1; lastSaved = url
             onFrame()
-            addToLiveStack(e, target: target)
+            addToLiveStack(e, target: target, panel: panel)
             if settings.autoDarks, darksWanted == nil, let t = e.header.temperature,
                DarkLibrary.needsDarks(temperature: t, gain: settings.gain, in: knownDarks) {
                 darksWanted = t
@@ -296,16 +319,16 @@ final class PlanRunner {
         if let actual = try? await Task.detached(priority: .utility, operation: { try Centering.solve(e, searchRadius: 3) }).value {
             let off = actual.separation(coord)
             lastOffset = off
-            if off > 0.15, currentTarget == target {
+            if off > 0.15, currentTarget == target, currentPanel == panel {
                 needsRecentre = true
                 live.note(String(format: "Drifted %.2f° off %@ — re-centring", off, target))
             }
         }
     }
 
-    private func addToLiveStack(_ e: RigExposure, target: String) {
+    private func addToLiveStack(_ e: RigExposure, target: String, panel: Int?) {
         let filter = e.header.string("FILTER") ?? ""
-        let key = target + "|" + filter
+        let key = target + "|" + filter + "|" + (panel.map(String.init) ?? "")
         let st = stacks[key] ?? LiveStacker(target: target)
         stacks[key] = st
         Task {
@@ -315,10 +338,23 @@ final class PlanRunner {
                 return (ImageExport.cgImage(s.image.downsampled(maxEdge: 1400)), s)
             }.value
             // Only show the target we're on (an older frame finishing late mustn't flip the view back).
-            guard let s = snap.1, target == currentTarget || currentTarget == nil else { return }
-            stackPreview = snap.0; stackTarget = filter.isEmpty ? target : "\(target) · \(filter == "IRCUT" ? "IR-cut" : filter)"
+            guard let s = snap.1, (target == currentTarget && panel == currentPanel) || currentTarget == nil else { return }
+            let name = panel.map { "\(target) · panel \($0 + 1)" } ?? target
+            stackPreview = snap.0; stackTarget = filter.isEmpty ? name : "\(name) · \(filter == "IRCUT" ? "IR-cut" : filter)"
             stackFrames = s.frames; stackRejected = s.rejected; stackSeconds = s.seconds
         }
+    }
+
+    /// Panel centres for a framed target, worked out once per run with the frame turned the way the scope
+    /// holds it now (alt-az: towards the zenith; wedge: along declination).
+    private func panels(for name: String, rig: SeestarRig) -> [SkyCoord]? {
+        if let p = mosaicPanels[name] { return p }
+        guard let t = runTargets[name], let f = t.framing, let site = live.status?.site ?? live.horizon?.site else { return nil }
+        let fa = Framing.frameAngle(t.aim, site: site, date: Date(), equatorial: rig.polarAligned)
+        let p = f.panels(t.coord, frameAngle: fa)
+        mosaicPanels[name] = p
+        if p.count > 1 { live.note("\(name): \(p.count)-panel mosaic, \(Int(Self.panelDwell / 60)) min per panel in turn") }
+        return p
     }
 
     // MARK: Closing the arm

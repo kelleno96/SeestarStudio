@@ -6,9 +6,11 @@ public struct PlanTarget: Codable, Sendable, Hashable, Identifiable {
     public var wantedMinutes: Double            // how much integration you'd like tonight
     /// Filter that suits it: "LP" (dual-band, for emission and planetary nebulae) or "IR" (IR-cut, broadband).
     public var filter: String?
+    /// Custom framing (centre, turn, mosaic size); nil = one frame centred on the object.
+    public var framing: Framing?
     public var id: String { name }
-    public init(name: String, coord: SkyCoord, wantedMinutes: Double = 120, filter: String? = nil) {
-        self.name = name; self.coord = coord; self.wantedMinutes = wantedMinutes; self.filter = filter
+    public init(name: String, coord: SkyCoord, wantedMinutes: Double = 120, filter: String? = nil, framing: Framing? = nil) {
+        self.name = name; self.coord = coord; self.wantedMinutes = wantedMinutes; self.filter = filter; self.framing = framing
     }
 }
 
@@ -93,7 +95,8 @@ public enum NightPlanner {
 
     /// Per step: how clear the target's field is (0 below `minAltitude`, behind something, or — with
     /// `avoidMoon` — next to a bright Moon), and its altitude.
-    public static func visibility(_ c: SkyCoord, site: Site, horizon: HorizonMap?, grid g: Grid, options o: Options) -> (clear: [Double], alt: [Double]) {
+    public static func visibility(_ c: SkyCoord, site: Site, horizon: HorizonMap?, grid g: Grid, options o: Options,
+                                  radius: Double? = nil) -> (clear: [Double], alt: [Double]) {
         var v = [Double](), a = [Double]()
         v.reserveCapacity(g.n); a.reserveCapacity(g.n)
         for i in 0..<g.n {
@@ -101,7 +104,7 @@ public enum NightPlanner {
             a.append(h.alt)
             if h.alt < o.minAltitude { v.append(0); continue }
             if o.avoidMoon, g.moon[i].lit >= o.moonIllumination, g.moon[i].coord.separation(c) < o.moonSeparation { v.append(0); continue }
-            v.append(horizon?.visibility(h, radius: o.fieldRadius) ?? 1)
+            v.append(horizon?.visibility(h, radius: radius ?? o.fieldRadius) ?? 1)
         }
         return (v, a)
     }
@@ -111,7 +114,7 @@ public enum NightPlanner {
         let g = grid(site: site, now: now, options: o)
         var vis = [String: [Double]](), alts = [String: [Double]]()
         for t in targets {
-            let r = visibility(t.coord, site: site, horizon: horizon, grid: g, options: o)
+            let r = visibility(t.aim, site: site, horizon: horizon, grid: g, options: o, radius: t.fieldRadius)
             vis[t.name] = r.clear; alts[t.name] = r.alt
         }
         let blocks = schedule(targets: targets, vis: vis, alts: alts, grid: g, options: o)
