@@ -38,7 +38,7 @@ public enum StackRunner {
         let fitsURL = folder.appendingPathComponent("master.fits")
         try FITS.write(image, header: hdr, to: fitsURL)
         let previewURL = folder.appendingPathComponent("preview.jpg")
-        let prev = Stretch.auto(BackgroundExtraction.quick(image.downsampled(maxEdge: 1600)))
+        let prev = Stretch.auto(BackgroundExtraction.quick(image))
         if let cg = ImageExport.cgImage(prev) { try? ImageExport.write(cg, to: previewURL, type: .jpeg, quality: 0.88) }
         if let rej = rejection {
             var r = rej.downsampled(maxEdge: 1600)

@@ -249,7 +249,7 @@ extension Library {
         let fits = folder.appendingPathComponent("master.fits")
         try FITS.write(image, header: hdr, to: fits)
         let previewURL = folder.appendingPathComponent("preview.jpg")
-        if let cg = ImageExport.cgImage(Stretch.auto(image.downsampled(maxEdge: 1600))) {
+        if let cg = ImageExport.cgImage(Stretch.auto(image)) {
             try? ImageExport.write(cg, to: previewURL, type: .jpeg, quality: 0.88)
         }
         // Narrowband false colour shouldn't be "corrected" back to natural colour.

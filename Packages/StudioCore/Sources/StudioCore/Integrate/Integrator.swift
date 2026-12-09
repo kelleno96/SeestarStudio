@@ -47,51 +47,62 @@ public enum Integrator {
         var out = [Float](repeating: 0, count: w * h * ch)
         var rejHi = [Float](repeating: 0, count: w * h), rejLo = [Float](repeating: 0, count: w * h)
         var cover = [Float](repeating: 0, count: w * h)
-        let band = 32
+        // Each band task stages a full n×band×width Float stack, so with many input frames the old
+        // fixed 32-row bands at full core concurrency could reserve gigabytes. Shrink the bands and
+        // cap concurrency so the staging buffers stay inside a fixed budget whatever the frame count.
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let budget = 512 * 1024 * 1024
+        let band = max(1, min(32, budget / (4 * cores * n * w)))
         let bands = (h + band - 1) / band
+        let concurrency = max(1, min(cores, bands, budget / (4 * n * w * band)))
         var done = 0
         let lock = NSLock()
 
-        try out.withUnsafeMutableBufferPointer { O in
-            try rejHi.withUnsafeMutableBufferPointer { RH in
-                try rejLo.withUnsafeMutableBufferPointer { RL in
-                    try cover.withUnsafeMutableBufferPointer { CV in
-                        var thrown: Error?
-                        DispatchQueue.concurrentPerform(iterations: bands) { b in
-                            if thrown != nil || (cancel?.isCancelled ?? false) { return }
-                            let y0 = b * band, y1 = min(h, y0 + band)
-                            let rows = y1 - y0, m = rows * w
-                            // stack[k * m + i] for frame k
-                            let stack = UnsafeMutablePointer<Float>.allocate(capacity: n * m)
-                            defer { stack.deallocate() }
-                            var vals = [Float](repeating: 0, count: n), wts = [Float](repeating: 0, count: n)
-                            var scratch = [Float](repeating: 0, count: n)
-                            for c in 0..<ch {
-                                for (k, inp) in inputs.enumerated() {
-                                    let dst = stack + k * m
-                                    inp.frame.readRows(channel: c, y0: y0, y1: y1, into: dst)
-                                    let off = inp.offset[c], sc = inp.scale, tg = inp.target[c]
-                                    for i in 0..<m { dst[i] = (dst[i] - off) * sc + tg }
-                                }
-                                for i in 0..<m {
-                                    var cnt = 0
-                                    for k in 0..<n {
-                                        let v = stack[k * m + i]
-                                        if v.isFinite { vals[cnt] = v; wts[cnt] = inputs[k].weight; cnt += 1 }
+        out.withUnsafeMutableBufferPointer { OB in
+            rejHi.withUnsafeMutableBufferPointer { RB in
+                rejLo.withUnsafeMutableBufferPointer { LB in
+                    cover.withUnsafeMutableBufferPointer { CB in
+                        // Raw pointers outlive the queue's wait, so operations may capture them.
+                        let O = OB.baseAddress!, RH = RB.baseAddress!, RL = LB.baseAddress!, CV = CB.baseAddress!
+                        let queue = OperationQueue()
+                        queue.maxConcurrentOperationCount = concurrency
+                        for b in 0..<bands {
+                            queue.addOperation {
+                                if cancel?.isCancelled ?? false { return }
+                                let y0 = b * band, y1 = min(h, y0 + band)
+                                let rows = y1 - y0, m = rows * w
+                                // stack[k * m + i] for frame k
+                                let stack = UnsafeMutablePointer<Float>.allocate(capacity: n * m)
+                                defer { stack.deallocate() }
+                                var vals = [Float](repeating: 0, count: n), wts = [Float](repeating: 0, count: n)
+                                var scratch = [Float](repeating: 0, count: n)
+                                for c in 0..<ch {
+                                    for (k, inp) in inputs.enumerated() {
+                                        let dst = stack + k * m
+                                        inp.frame.readRows(channel: c, y0: y0, y1: y1, into: dst)
+                                        let off = inp.offset[c], sc = inp.scale, tg = inp.target[c]
+                                        for i in 0..<m { dst[i] = (dst[i] - off) * sc + tg }
                                     }
-                                    let gi = (y0 * w) + i
-                                    if cnt == 0 { O[c * w * h + gi] = .nan; continue }
-                                    let (val, hi, lo) = combine(&vals, &wts, &scratch, cnt, method, options)
-                                    O[c * w * h + gi] = val
-                                    if c == 0 { CV[gi] = Float(cnt) }
-                                    RH[gi] += Float(hi) / Float(cnt) / Float(ch)
-                                    RL[gi] += Float(lo) / Float(cnt) / Float(ch)
+                                    for i in 0..<m {
+                                        var cnt = 0
+                                        for k in 0..<n {
+                                            let v = stack[k * m + i]
+                                            if v.isFinite { vals[cnt] = v; wts[cnt] = inputs[k].weight; cnt += 1 }
+                                        }
+                                        let gi = (y0 * w) + i
+                                        if cnt == 0 { O[c * w * h + gi] = .nan; continue }
+                                        let (val, hi, lo) = combine(&vals, &wts, &scratch, cnt, method, options)
+                                        O[c * w * h + gi] = val
+                                        if c == 0 { CV[gi] = Float(cnt) }
+                                        RH[gi] += Float(hi) / Float(cnt) / Float(ch)
+                                        RL[gi] += Float(lo) / Float(cnt) / Float(ch)
+                                    }
                                 }
+                                lock.lock(); done += 1; let f = Double(done) / Double(bands); lock.unlock()
+                                progress?(f)
                             }
-                            lock.lock(); done += 1; let f = Double(done) / Double(bands); lock.unlock()
-                            progress?(f)
                         }
-                        if let t = thrown { throw t }
+                        queue.waitUntilAllOperationsAreFinished()
                     }
                 }
             }

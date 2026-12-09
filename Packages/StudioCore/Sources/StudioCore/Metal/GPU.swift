@@ -59,35 +59,42 @@ public final class GPU: @unchecked Sendable {
 
     /// Bayer CFA → RGB using Malvar–He–Cutler gradient-corrected interpolation.
     /// `pattern` like "GRBG" describes the 2×2 tile in file row order.
+    // Every public kernel wraps its body in an autorelease pool: the stacking pipeline calls these
+    // thousands of times inside one GCD block, and without a per-call drain the autoreleased
+    // buffers and their shared-memory pages pile up until the system kills the process.
     public func debayer(_ cfa: Image, pattern: String) -> Image {
         precondition(cfa.channels == 1)
-        let codes = BayerPattern(pattern).codes.map { Int32($0) }
-        let w = cfa.width, h = cfa.height
-        let inB = buffer(cfa.data), outB = buffer(count: w * h * 3)
-        var dims = SIMD2<Int32>(Int32(w), Int32(h))
-        var pat = SIMD4<Int32>(codes[0], codes[1], codes[2], codes[3])
-        run("debayer_mhc", width: w, height: h) { e in
-            e.setBuffer(inB, offset: 0, index: 0); e.setBuffer(outB, offset: 0, index: 1)
-            e.setBytes(&dims, length: 8, index: 2); e.setBytes(&pat, length: 16, index: 3)
+        return autoreleasepool {
+            let codes = BayerPattern(pattern).codes.map { Int32($0) }
+            let w = cfa.width, h = cfa.height
+            let inB = buffer(cfa.data), outB = buffer(count: w * h * 3)
+            var dims = SIMD2<Int32>(Int32(w), Int32(h))
+            var pat = SIMD4<Int32>(codes[0], codes[1], codes[2], codes[3])
+            self.run("debayer_mhc", width: w, height: h) { e in
+                e.setBuffer(inB, offset: 0, index: 0); e.setBuffer(outB, offset: 0, index: 1)
+                e.setBytes(&dims, length: 8, index: 2); e.setBytes(&pat, length: 16, index: 3)
+            }
+            return Image(width: w, height: h, channels: 3, data: GPU.read(outB, count: w * h * 3))
         }
-        return Image(width: w, height: h, channels: 3, data: GPU.read(outB, count: w * h * 3))
     }
 
     /// Resample `src` into a new image of size outW×outH. `inverse` maps output pixel → source pixel
     /// (affine, row-major 2×3: sx = a*x + b*y + c, sy = d*x + e*y + f). Pixels without data are NaN.
     public func warpLanczos(_ src: Image, inverse m: Affine, outWidth: Int, outHeight: Int) -> Image {
-        let w = src.width, h = src.height
-        let inB = buffer(src.data), outB = buffer(count: outWidth * outHeight * src.channels)
-        var dims = SIMD4<Int32>(Int32(w), Int32(h), Int32(outWidth), Int32(outHeight))
-        var ch = Int32(src.channels)
-        var mat = [Float(m.a), Float(m.b), Float(m.c), Float(m.d), Float(m.e), Float(m.f)]
-        run("warp_lanczos3", width: outWidth, height: outHeight) { e in
-            e.setBuffer(inB, offset: 0, index: 0); e.setBuffer(outB, offset: 0, index: 1)
-            e.setBytes(&dims, length: 16, index: 2); e.setBytes(&mat, length: 24, index: 3)
-            e.setBytes(&ch, length: 4, index: 4)
+        autoreleasepool {
+            let w = src.width, h = src.height
+            let inB = buffer(src.data), outB = buffer(count: outWidth * outHeight * src.channels)
+            var dims = SIMD4<Int32>(Int32(w), Int32(h), Int32(outWidth), Int32(outHeight))
+            var ch = Int32(src.channels)
+            var mat = [Float(m.a), Float(m.b), Float(m.c), Float(m.d), Float(m.e), Float(m.f)]
+            self.run("warp_lanczos3", width: outWidth, height: outHeight) { e in
+                e.setBuffer(inB, offset: 0, index: 0); e.setBuffer(outB, offset: 0, index: 1)
+                e.setBytes(&dims, length: 16, index: 2); e.setBytes(&mat, length: 24, index: 3)
+                e.setBytes(&ch, length: 4, index: 4)
+            }
+            return Image(width: outWidth, height: outHeight, channels: src.channels,
+                         data: GPU.read(outB, count: outWidth * outHeight * src.channels))
         }
-        return Image(width: outWidth, height: outHeight, channels: src.channels,
-                     data: GPU.read(outB, count: outWidth * outHeight * src.channels))
     }
 
     /// Separable Gaussian blur of every channel.
@@ -101,34 +108,38 @@ public final class GPU: @unchecked Sendable {
 
     /// Separable convolution with a symmetric 1-D kernel (applied along x then y), edge-clamped.
     public func separable(_ src: Image, kernel: [Float]) -> Image {
-        let w = src.width, h = src.height, n = src.data.count
-        let a = buffer(src.data), tmp = buffer(count: n), out = buffer(count: n)
-        let kb = buffer(kernel)
-        var dims = SIMD4<Int32>(Int32(w), Int32(h), Int32(src.channels), Int32(kernel.count / 2))
-        for (inp, outp, dir) in [(a, tmp, Int32(0)), (tmp, out, Int32(1))] {
-            var d = dir
-            run("conv1d", width: w, height: h * src.channels) { e in
-                e.setBuffer(inp, offset: 0, index: 0); e.setBuffer(outp, offset: 0, index: 1)
-                e.setBuffer(kb, offset: 0, index: 2); e.setBytes(&dims, length: 16, index: 3)
-                e.setBytes(&d, length: 4, index: 4)
+        autoreleasepool {
+            let w = src.width, h = src.height, n = src.data.count
+            let a = buffer(src.data), tmp = buffer(count: n), out = buffer(count: n)
+            let kb = buffer(kernel)
+            var dims = SIMD4<Int32>(Int32(w), Int32(h), Int32(src.channels), Int32(kernel.count / 2))
+            for (inp, outp, dir) in [(a, tmp, Int32(0)), (tmp, out, Int32(1))] {
+                var d = dir
+                self.run("conv1d", width: w, height: h * src.channels) { e in
+                    e.setBuffer(inp, offset: 0, index: 0); e.setBuffer(outp, offset: 0, index: 1)
+                    e.setBuffer(kb, offset: 0, index: 2); e.setBytes(&dims, length: 16, index: 3)
+                    e.setBytes(&d, length: 4, index: 4)
+                }
             }
+            return Image(width: w, height: h, channels: src.channels, data: GPU.read(out, count: n))
         }
-        return Image(width: w, height: h, channels: src.channels, data: GPU.read(out, count: n))
     }
 
     /// À trous (B3-spline, holes) smoothing at a given scale — used by wavelet transforms.
     public func atrous(_ src: Image, scale: Int) -> Image {
-        let w = src.width, h = src.height, n = src.data.count
-        let a = buffer(src.data), tmp = buffer(count: n), out = buffer(count: n)
-        var dims = SIMD4<Int32>(Int32(w), Int32(h), Int32(src.channels), Int32(1 << scale))
-        for (inp, outp, dir) in [(a, tmp, Int32(0)), (tmp, out, Int32(1))] {
-            var d = dir
-            run("atrous_b3", width: w, height: h * src.channels) { e in
-                e.setBuffer(inp, offset: 0, index: 0); e.setBuffer(outp, offset: 0, index: 1)
-                e.setBytes(&dims, length: 16, index: 2); e.setBytes(&d, length: 4, index: 3)
+        autoreleasepool {
+            let w = src.width, h = src.height, n = src.data.count
+            let a = buffer(src.data), tmp = buffer(count: n), out = buffer(count: n)
+            var dims = SIMD4<Int32>(Int32(w), Int32(h), Int32(src.channels), Int32(1 << scale))
+            for (inp, outp, dir) in [(a, tmp, Int32(0)), (tmp, out, Int32(1))] {
+                var d = dir
+                self.run("atrous_b3", width: w, height: h * src.channels) { e in
+                    e.setBuffer(inp, offset: 0, index: 0); e.setBuffer(outp, offset: 0, index: 1)
+                    e.setBytes(&dims, length: 16, index: 2); e.setBytes(&d, length: 4, index: 3)
+                }
             }
+            return Image(width: w, height: h, channels: src.channels, data: GPU.read(out, count: n))
         }
-        return Image(width: w, height: h, channels: src.channels, data: GPU.read(out, count: n))
     }
 
     // MARK: - Kernel source

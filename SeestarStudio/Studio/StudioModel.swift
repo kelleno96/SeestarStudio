@@ -21,6 +21,7 @@ final class StudioModel {
     var recipe = EditRecipe() { didSet { if recipe != oldValue { scheduleRender(); scheduleSave() } } }
     var rendered: CGImage?
     var before: CGImage?
+    private var beforeGeometryKey = -1   // geometry hash the `before` layer was rendered with
     var rendering = false
     var histogram: [[Int]] = []
     var report = ProcessInfoReport()
@@ -60,14 +61,13 @@ final class StudioModel {
                 var (img, hdr) = try FITS.read(url)
                 // Seestar's own stacks are stored as 16-bit, already stretched a little — still fine as input.
                 if img.channels == 1, let pat = hdr.bayerPattern { img = GPU.shared.debayer(img, pattern: pat) }
-                let proxyImg = img.downsampled(maxEdge: 1800)
+                let proxyImg = img   // full resolution: the interactive pipeline caches per stage, so sliders stay responsive
                 let scale = Double(proxyImg.width) / Double(img.width)
                 let wcs = WCS(header: hdr)
                 await MainActor.run {
                     self.master = img; self.header = hdr; self.proxyScale = scale
                     self.masterSize = (img.width, img.height)
                     self.proxy = StudioPipeline(source: proxyImg, header: hdr, solution: nil, scale: scale)
-                    self.before = ImageExport.cgImage(Stretch.auto(proxyImg))
                     self.loading = false
                     self.scheduleRender()
                 }
@@ -97,19 +97,30 @@ final class StudioModel {
         if rendering { pending = true; return }
         rendering = true
         let r = recipe
+        let bkey = beforeGeometryKey
         Task.detached(priority: .userInitiated) {
             let out = p.render(r)
             let cg = ImageExport.cgImage(out)
             let hist = Tone.histogram(out, bins: 128)
+            // Rebuild the compare "before" layer only when its geometry (crop/flip/rotation) changes.
+            let gk = Self.geometryKey(r)
+            let beforeCG = gk == bkey ? nil : ImageExport.cgImage(Stretch.auto(p.geometryRender(r)))
             await MainActor.run {
                 self.rendered = cg
                 self.histogram = hist
                 self.report = p.report
+                if let beforeCG { self.before = beforeCG; self.beforeGeometryKey = gk }
                 self.rendering = false
                 self.updateAnnotations()
                 if self.pending { self.pending = false; self.scheduleRender() }
             }
         }
+    }
+
+    nonisolated static func geometryKey(_ r: EditRecipe) -> Int {
+        var h = Hasher()
+        h.combine(r.rotation); h.combine(r.flipHorizontal); h.combine(r.crop)
+        return h.finalize()
     }
 
     func scheduleSave() {
@@ -137,12 +148,11 @@ final class StudioModel {
         func toDisplay(_ x: Double, _ y: Double) -> (Double, Double)? {
             var px = (x - Double(crop.x)) * s, py = (y - Double(crop.y)) * s
             guard px >= 0, py >= 0, px < cw, py < ch else { return nil }
-            py = ch - 1 - py   // display flips rows
             if recipe.flipHorizontal { px = cw - 1 - px }
             switch ((recipe.rotation % 360) + 360) % 360 {
-            case 90: return (ch - 1 - py, px)
+            case 90: return (py, cw - 1 - px)
             case 180: return (cw - 1 - px, ch - 1 - py)
-            case 270: return (py, cw - 1 - px)
+            case 270: return (ch - 1 - py, px)
             default: return (px, py)
             }
         }

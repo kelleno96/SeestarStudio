@@ -13,8 +13,9 @@ public enum ExportFormat: String, CaseIterable, Codable, Sendable, Identifiable 
 
 public enum ImageExport {
     /// Convert a display-ready (already stretched, 0...1) image into a CGImage.
-    /// `flipForDisplay`: FITS stores row 0 at the bottom; flip so north-up images look right.
-    public static func cgImage(_ img: Image, bits16: Bool = false, flipForDisplay: Bool = true) -> CGImage? {
+    /// Seestar FITS store row 0 at the top (north-up, same as the device app), so file order is
+    /// displayed as-is — no row flip.
+    public static func cgImage(_ img: Image, bits16: Bool = false) -> CGImage? {
         let w = img.width, h = img.height, n = img.planeSize
         let comps = img.channels == 3 ? 3 : 1
         let cs = comps == 3 ? CGColorSpace(name: CGColorSpace.sRGB)! : CGColorSpaceCreateDeviceGray()
@@ -24,10 +25,9 @@ public enum ImageExport {
             buf.withUnsafeMutableBufferPointer { o in
                 src.withUnsafeBufferPointer { s in
                     parallelRows(h) { y in
-                        let sy = flipForDisplay ? h - 1 - y : y
                         for x in 0..<w {
                             for c in 0..<comps {
-                                let v = s[c * n + sy * w + x]
+                                let v = s[c * n + y * w + x]
                                 o[(y * w + x) * comps + c] = UInt16(max(0, min(65535, v * 65535 + 0.5)))
                             }
                         }
@@ -45,10 +45,9 @@ public enum ImageExport {
             buf.withUnsafeMutableBufferPointer { o in
                 src.withUnsafeBufferPointer { s in
                     parallelRows(h) { y in
-                        let sy = flipForDisplay ? h - 1 - y : y
                         for x in 0..<w {
                             for c in 0..<comps {
-                                let v = s[c * n + sy * w + x]
+                                let v = s[c * n + y * w + x]
                                 o[(y * w + x) * bpp + c] = UInt8(max(0, min(255, v * 255 + 0.5)))
                             }
                         }

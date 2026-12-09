@@ -169,6 +169,13 @@ public final class StudioPipeline: @unchecked Sendable {
         return orient(tn, r)
     }
 
+    /// The source with only the recipe's geometry (crop, flip, rotation) applied — the compare
+    /// "before" layer, so it stays aligned with the edited render.
+    public func geometryRender(_ r: EditRecipe) -> Image {
+        lock.lock(); defer { lock.unlock() }
+        return orient(geometry(source, r), r)
+    }
+
     /// Only the linear stages (crop, background, colour, deconvolution) — for exporting a linear FITS.
     public func renderLinear(_ r: EditRecipe) -> Image {
         var lin = r
