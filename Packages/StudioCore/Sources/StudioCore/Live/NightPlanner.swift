@@ -11,13 +11,25 @@ public struct PlanTarget: Codable, Sendable, Hashable, Identifiable {
     /// Times you've set for it. When there are any, it's imaged at exactly these times (and `wantedMinutes`
     /// is ignored); the rest of the night is scheduled around them. nil or empty = the planner chooses.
     public var slots: [TimeSlot]?
+    /// Sub lengths for stretches of the night: 10 s to start with, 60 s once it's high, for instance. Each entry
+    /// is an interval (the same minutes-after-noon as a `TimeSlot`, so it lines up with the target's times and
+    /// carries across a night boundary) and the sub length to use inside it. nil or empty = the run's sub length
+    /// everywhere, which is how every plan behaved before this existed.
+    public var exposureSegments: [ExposureSegment]?
     public var id: String { name }
     public var hasSetTimes: Bool { !(slots ?? []).isEmpty }
+    public var hasExposureSegments: Bool { !(exposureSegments ?? []).isEmpty }
     public init(name: String, coord: SkyCoord, wantedMinutes: Double = 120, filter: String? = nil, framing: Framing? = nil,
-                slots: [TimeSlot]? = nil) {
+                slots: [TimeSlot]? = nil, exposureSegments: [ExposureSegment]? = nil) {
         self.name = name; self.coord = coord; self.wantedMinutes = wantedMinutes; self.filter = filter; self.framing = framing
         self.slots = slots
+        self.exposureSegments = exposureSegments
     }
+
+    /// The sub length this target wants at a moment of the night — the one covering it — or nil to use the
+    /// run's own sub length. A stretch covers `from` up to (not including) `to`, so two stretches that meet
+    /// hand over cleanly; where they overlap, the one that starts earliest wins.
+    public func exposureSeconds(at minutes: Double) -> Double? { SubLength.pick(exposureSegments, at: minutes) }
 }
 
 /// A time of night, kept as minutes after noon on the night's first day so a plan carries over from one
@@ -59,6 +71,50 @@ public struct TimeSlot: Codable, Sendable, Hashable {
             if cut.to < s.to { parts.append(TimeSlot(from: cut.to, to: s.to)) }
             return parts
         }
+    }
+}
+
+/// One stretch of the night with its own sub length, on the same minutes-after-noon clock as `TimeSlot`.
+public struct ExposureSegment: Codable, Sendable, Hashable {
+    public var from: Double
+    public var to: Double
+    /// Sub length in seconds while this stretch lasts.
+    public var seconds: Double
+    public init(from: Double, to: Double, seconds: Double) {
+        self.from = from; self.to = to; self.seconds = seconds
+    }
+    public init(slot: TimeSlot, seconds: Double) { self.init(from: slot.from, to: slot.to, seconds: seconds) }
+
+    public var slot: TimeSlot { TimeSlot(from: from, to: to) }
+    public var minutes: Double { to - from }
+    /// Covers a moment from its start up to (not including) its end.
+    public func covers(_ minutes: Double) -> Bool { from <= minutes && minutes < to }
+
+    /// Usable stretches only (the ones that run forwards and ask for a positive sub length), in time order,
+    /// with neighbours of the same length joined.
+    public static func normalized(_ segments: [ExposureSegment]) -> [ExposureSegment] {
+        var out = [ExposureSegment]()
+        for s in segments.filter({ $0.to > $0.from && $0.seconds > 0 }).sorted(by: { $0.from < $1.from }) {
+            if let last = out.last, s.from <= last.to, s.seconds == last.seconds { out[out.count - 1].to = max(last.to, s.to) } else { out.append(s) }
+        }
+        return out
+    }
+}
+
+/// Which sub length to shoot at a moment: a target's own stretch if one covers it, else the run's setting.
+public enum SubLength {
+    /// The sub length a target asks for at this minute of the night, or nil when no stretch covers it.
+    public static func pick(_ segments: [ExposureSegment]?, at minutes: Double) -> Double? {
+        for s in (segments ?? []).sorted(by: { $0.from < $1.from }) where s.seconds > 0 && s.covers(minutes) { return s.seconds }
+        return nil
+    }
+    /// …and the run's sub length to fall back on when no stretch covers the moment.
+    public static func pick(_ segments: [ExposureSegment]?, at minutes: Double, fallback: Double) -> Double {
+        pick(segments, at: minutes) ?? fallback
+    }
+    /// The same, given a moment of the night and the noon the target's minutes are counted from.
+    public static func pick(_ segments: [ExposureSegment]?, at date: Date, noon: Date, fallback: Double) -> Double {
+        pick(segments, at: date.timeIntervalSince(noon) / 60, fallback: fallback)
     }
 }
 

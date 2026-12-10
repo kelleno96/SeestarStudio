@@ -203,6 +203,18 @@ final class AgentTools {
         if pt.hasSetTimes, let noon = plan.noon {
             r["set_times"] = (pt.slots ?? []).map { s in let (a, b) = s.dates(noon: noon); return "\(t(a))–\(t(b))" }
         }
+        let segs = pt.exposureSegments ?? []
+        if segs.isEmpty {
+            r["sub_lengths"] = "the run's Sub length all night (no per-target schedule)"
+        } else if let noon = plan.noon {
+            r["sub_lengths"] = segs.map { s in
+                let (a, b) = s.slot.dates(noon: noon)
+                return "\(t(a))–\(t(b)): \(Int(s.seconds.rounded())) s"
+            }
+            r["sub_lengths_elsewhere"] = "the run's Sub length in the Run the plan card"
+        } else {
+            r["sub_lengths"] = segs.map { "\(Int($0.from))–\(Int($0.to)) min after noon: \(Int($0.seconds)) s" }
+        }
         if let c = info?.common ?? pick?.title { r["title"] = c }
         if let k = pick?.kind ?? info?.kind { r["type"] = k }
         if let why = pick?.why ?? info?.why { r["why"] = why }
@@ -278,7 +290,7 @@ final class AgentTools {
                  properties: ["name": nameProp], required: ["name"]) { [unowned self] a in try await details(a) },
 
             Tool(name: "get_plan", title: "Tonight's plan",
-                 description: "The plan: schedule blocks, each target (the user's own picks and the app's suggestions) with wanted and scheduled time, filter and framing, plus the plan options and skipped suggestions.",
+                 description: "The plan: schedule blocks, each target (the user's own picks and the app's suggestions) with wanted and scheduled time, filter, sub lengths and framing, plus the plan options and skipped suggestions.",
                  properties: [:], required: []) { [unowned self] _ in try await getPlan() },
 
             Tool(name: "get_library", title: "Imaging history",
@@ -306,10 +318,12 @@ final class AgentTools {
 
             Tool(name: "update_plan_target", title: "Change a plan target",
                  description: """
-                 Change a target's wanted time, filter, when it's imaged, or framing (adds it to the user's picks if it was an app suggestion). \
+                 Change a target's wanted time, filter, when it's imaged, its sub lengths, or framing (adds it to the user's picks if it was an app suggestion). \
                  times = the exact times to image it, replacing any set before (e.g. ["22:30-23:45", "02:00-03:00"] to come back to it later); \
                  with times set it's imaged only then, any other target's set times there give way, and the planner fills the rest of \
                  the night around them. planner_chooses_times hands timing back to the planner (wanted_minutes then applies). \
+                 sub_lengths = stretches of the night each shot at their own sub length, so "10 s for the first hour, then 60 s" is part of the plan \
+                 instead of a change mid-run; whatever no stretch covers uses the run's Sub length. \
                  Framing: width/height in panels (1, 1.5 or 2 each way; above 1 makes a mosaic, panels overlap 12%), \
                  rotation_deg = position angle of the picture's long side, east of north (default: the camera's own angle, \
                  which tiles a mosaic exactly; on the equatorial wedge that's 0 = long side north–south), offsets move the \
@@ -322,6 +336,16 @@ final class AgentTools {
                     "times": ["type": "array", "items": ["type": "string", "description": "HH:MM-HH:MM, local 24-hour"],
                               "description": "Exact times to image it tonight."],
                     "planner_chooses_times": ["type": "boolean"],
+                    "sub_lengths": ["type": "array", "description": "Stretches of the night with their own sub length, replacing any set before.",
+                                    "items": ["type": "object",
+                                              "properties": [
+                                                  "from": ["type": "string", "description": "Start of the stretch, local 24-hour HH:MM."],
+                                                  "to": ["type": "string", "description": "End of the stretch, HH:MM (after midnight = 01:30)."],
+                                                  "seconds": ["type": "number", "minimum": 1, "maximum": 600, "description": "Sub length in seconds."],
+                                              ],
+                                              "required": ["from", "to", "seconds"]],
+                                    "description": "e.g. [{from: \"22:30\", to: \"23:30\", seconds: 10}, {from: \"23:30\", to: \"05:00\", seconds: 60}]. Times no stretch covers use the run's sub length."],
+                    "clear_sub_lengths": ["type": "boolean", "description": "Back to the run's sub length all night."],
                     "width_panels": ["type": "number", "minimum": 1, "maximum": 2],
                     "height_panels": ["type": "number", "minimum": 1, "maximum": 2],
                     "rotation_deg": ["type": "number", "minimum": 0, "maximum": 180],
@@ -613,6 +637,24 @@ final class AgentTools {
                 return TimeSlot(from: from, to: to, noon: noon)
             }
             plan.setSlots(pn, slots)
+        }
+        if bool(a, "clear_sub_lengths") == true { plan.setExposureSegments(pn, []) }
+        if let segs = a["sub_lengths"] as? [[String: Any]] {
+            guard let noon = plan.noon else { throw ToolError("No plan yet.") }
+            let parsed = try segs.enumerated().map { (i, s) -> ExposureSegment in
+                let from = string(s, "from") ?? "", to = string(s, "to") ?? ""
+                let f: Date, e: Date
+                do { f = try parseTime(from, n); e = try parseTime(to, n) } catch {
+                    throw ToolError("sub_lengths[\(i)]: \(error.localizedDescription)")
+                }
+                guard let sec = number(s, "seconds"), (1...600).contains(sec) else {
+                    throw ToolError("sub_lengths[\(i)]: “seconds” must be between 1 and 600.")
+                }
+                let slot = TimeSlot(from: f, to: e, noon: noon)
+                guard slot.minutes >= 1 else { throw ToolError("sub_lengths[\(i)]: “to” isn't after “from”.") }
+                return ExposureSegment(slot: slot, seconds: sec)
+            }
+            plan.setExposureSegments(pn, parsed)
         }
         let framingKeys = ["width_panels", "height_panels", "rotation_deg", "offset_east_arcmin", "offset_north_arcmin"]
         if bool(a, "reset_framing") == true {

@@ -202,6 +202,16 @@ final class PlanModel {
         if let k = targets.firstIndex(where: { $0.name == name }) { targets[k].slots = nil }
     }
 
+    // MARK: Sub lengths
+
+    /// A target's sub lengths for stretches of the night (nil or empty = the run's sub length all night).
+    /// Anything unusable is dropped and the rest put in time order.
+    func setExposureSegments(_ name: String, _ segments: [ExposureSegment]) {
+        keep(name)
+        let clean = ExposureSegment.normalized(segments)
+        if let k = targets.firstIndex(where: { $0.name == name }) { targets[k].exposureSegments = clean.isEmpty ? nil : clean }
+    }
+
     /// Replace all of a target's set times.
     func setSlots(_ name: String, _ slots: [TimeSlot]) {
         clearSlots(name)

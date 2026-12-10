@@ -548,6 +548,119 @@ final class SetTimesTests: XCTestCase {
     }
 }
 
+final class SubLengthTests: XCTestCase {
+    // Sub-length stretches are minutes past local noon, like slots: run these as if at the site.
+    private var savedZone: TimeZone!
+    override func setUp() { savedZone = NSTimeZone.default; NSTimeZone.default = TimeZone(identifier: "America/Los_Angeles")! }
+    override func tearDown() { NSTimeZone.default = savedZone }
+
+    /// "10 s for the first hour, then 60 s": the first hour covers its own start, the next minute the second
+    /// stretch, and each end hands over exactly once.
+    func testSelectionAndBoundaries() {
+        let segs = [ExposureSegment(from: 630, to: 690, seconds: 10), ExposureSegment(from: 690, to: 840, seconds: 60)]
+        XCTAssertEqual(SubLength.pick(segs, at: 629.999), nil)
+        XCTAssertEqual(SubLength.pick(segs, at: 630), 10)
+        XCTAssertEqual(SubLength.pick(segs, at: 660), 10)
+        XCTAssertEqual(SubLength.pick(segs, at: 689.999), 10)
+        XCTAssertEqual(SubLength.pick(segs, at: 690), 60)          // the boundary belongs to the next stretch
+        XCTAssertEqual(SubLength.pick(segs, at: 839.9), 60)
+        XCTAssertEqual(SubLength.pick(segs, at: 840), nil)
+        // …and the run's sub length covers the moments nothing does.
+        XCTAssertEqual(SubLength.pick(segs, at: 600, fallback: 15), 15)
+        XCTAssertEqual(SubLength.pick(segs, at: 900, fallback: 15), 15)
+    }
+
+    /// No schedule at all (nil, as stored before this existed, or an empty one) is the run's sub length all night.
+    func testEmptyScheduleFallsBack() {
+        for segs: [ExposureSegment]? in [nil, [], [ExposureSegment(from: 630, to: 630, seconds: 10)]] {
+            for m in [0.0, 630.0, 700.0, 1440.0] { XCTAssertEqual(SubLength.pick(segs, at: m, fallback: 30), 30) }
+        }
+        var t = PlanTarget(name: "M42", coord: SkyCoord(ra: 83.82, dec: -5.39))
+        XCTAssertFalse(t.hasExposureSegments)
+        XCTAssertNil(t.exposureSeconds(at: 700))
+        t.exposureSegments = ExposureSegment.normalized([ExposureSegment(from: 630, to: 690, seconds: 10)])
+        XCTAssertTrue(t.hasExposureSegments)
+        XCTAssertEqual(t.exposureSeconds(at: 660), 10)
+        XCTAssertNil(t.exposureSeconds(at: 700))
+    }
+
+    /// Stretches that don't cover the whole block: the gaps keep the run's sub length, so a change partway
+    /// through the night leaves the rest of it alone.
+    func testPartCoveredBlock() {
+        let t = PlanTarget(name: "M42", coord: SkyCoord(ra: 83.82, dec: -5.39),
+                           exposureSegments: [ExposureSegment(from: 645, to: 705, seconds: 10)])
+        // A block from 22:30 to 01:00: short subs for its first half hour, the run's length after.
+        for (minutes, want) in [(630.0, 15.0), (644.9, 15.0), (645.0, 10.0), (704.0, 10.0), (705.0, 15.0), (780.0, 15.0)] {
+            XCTAssertEqual(SubLength.pick(t.exposureSegments, at: minutes, fallback: 15), want)
+        }
+        // Where two stretches overlap the earlier one wins, and a stretch is picked by its own clock, not the order given.
+        let overlap = [ExposureSegment(from: 660, to: 720, seconds: 60), ExposureSegment(from: 630, to: 690, seconds: 10)]
+        XCTAssertEqual(SubLength.pick(overlap, at: 665, fallback: 15), 10)
+        XCTAssertEqual(SubLength.pick(overlap, at: 700, fallback: 15), 60)
+    }
+
+    /// Stretches are tidied before use: unusable ones dropped, order and touching equals put right.
+    func testNormalization() {
+        let n = ExposureSegment.normalized([
+            ExposureSegment(from: 700, to: 760, seconds: 60),
+            ExposureSegment(from: 630, to: 690, seconds: 10),
+            ExposureSegment(from: 690, to: 700, seconds: 60),
+            ExposureSegment(from: 760, to: 800, seconds: 60),
+            ExposureSegment(from: 800, to: 790, seconds: 5),      // runs backwards
+            ExposureSegment(from: 500, to: 560, seconds: 0),      // asks for nothing
+        ])
+        XCTAssertEqual(n, [ExposureSegment(from: 630, to: 690, seconds: 10), ExposureSegment(from: 690, to: 800, seconds: 60)])
+        // The same on the slot clock a plan's times use.
+        XCTAssertEqual(ExposureSegment(slot: TimeSlot(from: 630, to: 690), seconds: 10), ExposureSegment(from: 630, to: 690, seconds: 10))
+    }
+
+    /// A date and the night's noon pick the same stretch as its minutes, so a run can ask per sub.
+    func testPicksFromClockTime() {
+        let now = ISO8601DateFormatter().date(from: "2026-12-09T03:00:00Z")!    // 7 pm PST
+        let noon = TimeSlot.noon(of: now)
+        let segs = [ExposureSegment(from: 630, to: 690, seconds: 10)]           // 22:30–23:30 local
+        XCTAssertEqual(SubLength.pick(segs, at: noon.addingTimeInterval(660 * 60), noon: noon, fallback: 15), 10)
+        XCTAssertEqual(SubLength.pick(segs, at: now, noon: noon, fallback: 15), 15)
+    }
+
+    /// Plans are stored in UserDefaults, so one written before this field existed has to decode with no
+    /// schedule rather than fail and lose the night.
+    func testLegacyTargetDecodesWithoutSchedule() throws {
+        let legacy = """
+        [{"name":"M42","coord":{"ra":83.82,"dec":-5.39},"wantedMinutes":120,"filter":"LP","slots":[{"from":630,"to":690}]},
+          {"name":"M31","coord":{"ra":10.68,"dec":41.27},"wantedMinutes":60}]
+        """
+        let decoded = try JSONDecoder().decode([PlanTarget].self, from: Data(legacy.utf8))
+        XCTAssertEqual(decoded.count, 2)
+        XCTAssertNil(decoded[0].exposureSegments)
+        XCTAssertFalse(decoded[0].hasExposureSegments)
+        XCTAssertEqual(SubLength.pick(decoded[0].exposureSegments, at: 660, fallback: 15), 15)
+        XCTAssertEqual(decoded[0].slots?.first?.to, 690)
+        // Round-trips with a schedule, and the stored form of a schedule is just times and seconds.
+        var withSegs = decoded[0]
+        withSegs.exposureSegments = [ExposureSegment(from: 630, to: 690, seconds: 10)]
+        let back = try JSONDecoder().decode([PlanTarget].self, from: JSONEncoder().encode([withSegs]))
+        XCTAssertEqual(back.first?.exposureSegments, [ExposureSegment(from: 630, to: 690, seconds: 10)])
+        let stored = try JSONEncoder().encode([withSegs])
+        let json = String(data: stored, encoding: .utf8) ?? ""
+        XCTAssertTrue(json.contains("\"from\":630"), json)
+        XCTAssertTrue(json.contains("\"exposureSegments\""), json)
+    }
+
+    /// A stored plan keeps its sub lengths; the schedule doesn't change how the night is blocked out.
+    func testScheduleDoesNotChangeThePlan() {
+        let now = ISO8601DateFormatter().date(from: "2026-12-09T03:00:00Z")!
+        let site = Site(latitude: 37.34, longitude: -121.64)
+        let plain = PlanTarget(name: "M42", coord: SkyCoord(ra: 83.82, dec: -5.39), wantedMinutes: 300)
+        let segmented = PlanTarget(name: "M42", coord: SkyCoord(ra: 83.82, dec: -5.39), wantedMinutes: 300,
+                                   exposureSegments: [ExposureSegment(from: 630, to: 690, seconds: 10)])
+        let a = NightPlanner.plan(targets: [plain], site: site, horizon: nil, now: now)
+        let b = NightPlanner.plan(targets: [segmented], site: site, horizon: nil, now: now)
+        XCTAssertEqual(a.blocks.map { $0.start }, b.blocks.map { $0.start })
+        XCTAssertEqual(a.blocks.map { $0.end }, b.blocks.map { $0.end })
+    }
+}
+
 final class CameraFieldTests: XCTestCase {
     /// A 2160 × 3840 frame solved at 2.243″/px (a wide-field Seestar) is about 81′ × 144′; an S50's
     /// 1080 × 1920 at 2.39″ is the familiar 43′ × 77′.

@@ -299,7 +299,8 @@ struct SkyPlanView: View {
                                 onSkip: autoFill && item.suggestion != nil && item.pick == nil ? { skip(item.name); selected = nil } : nil,
                                 onFraming: { setFraming(item, $0) },
                                 onSlot: { a, b, keep in planner.changeSlot(item.name, from: a, to: b, keepPlanned: keep) },
-                                onClearSlots: { planner.clearSlots(item.name) })
+                                onClearSlots: { planner.clearSlots(item.name) },
+                                onSegments: { planner.setExposureSegments(item.name, $0) })
                     .id(item.name)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
@@ -556,6 +557,10 @@ private struct RunPlanCard: View {
                     Stepper(value: $runner.settings.gain, in: 0...300, step: 10) {
                         Text("Gain \(runner.settings.gain)")
                     }.fixedSize()
+                    if !ownSubLengths.isEmpty {
+                        Text(ownSubLengths).font(.caption).foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 HStack(spacing: 12) {
                     Picker("Filter", selection: $runner.settings.filterMode) {
@@ -621,6 +626,17 @@ private struct RunPlanCard: View {
     }
 
     var canStart: Bool { model.live.isConnected && model.live.busy == nil && !model.live.surveying && !targets.isEmpty }
+
+    /// Targets with their own sub lengths: the stepper above is the default for everything else.
+    var ownSubLengths: String {
+        let own = targets.filter(\.hasExposureSegments)
+        guard !own.isEmpty else { return "" }
+        let list = own.map { t in
+            let secs = (t.exposureSegments ?? []).map { "\(Int($0.seconds))" }.joined(separator: " → ")
+            return "\(t.name) keeps its own (\(secs) s)"
+        }.joined(separator: "; ")
+        return "\(list). This is the length for everything else."
+    }
 
     func framesLine(_ r: PlanRunner) -> String {
         if r.framesSaved == 0 { return "No frames saved yet" }

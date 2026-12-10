@@ -161,7 +161,10 @@ the Paint clear / Paint blocked brushes, which work on the chart above too.
 
 Still on *Sky map & plan*, the **Run the plan** card:
 
-1. Set sub length and gain (gain 200 matches the Seestar's own darks — see below).
+1. Set sub length and gain (gain 200 matches the Seestar's own darks — see below). The sub length here
+   is the whole night's default; a target can have stretches of its own — open it on the plan and set, say
+   10 s for the first hour and 60 s after, so a change partway through the night doesn't mean stopping the
+   run and re-slewing.
 2. Pick the filter mode: **By target** (the default — LP for emission and planetary nebulae, IR-cut
    for galaxies, clusters and reflection nebulae), leave as is, IR-cut, LP, or **LP, then IR-cut** (LP for the first hours for
    hydrogen targets, then IR-cut — set how many hours).

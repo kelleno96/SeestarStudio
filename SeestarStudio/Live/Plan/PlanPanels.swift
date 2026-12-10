@@ -267,6 +267,12 @@ struct PlanPanel: View {
                     if e.pinned { Image(systemName: "pin.fill").font(.system(size: 8.5)).foregroundStyle(Theme.accent) }
                     else { Text("Suggested").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.faint) }
                     if let f = e.target.filter { FilterTag(filter: f) }
+                    if let s = e.target.exposureSegments, !s.isEmpty {
+                        Text(s.map { "\(Int($0.seconds)) s" }.joined(separator: " → ")).font(.system(size: 9.5, weight: .bold))
+                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                            .background(Capsule().fill(Theme.accent.opacity(0.14))).foregroundStyle(Theme.accent)
+                            .help("Its own sub lengths for stretches of the night — set them on its page")
+                    }
                     if e.target.isMosaic, let f = e.target.framing {
                         Text("\(Self.k(f.width))×\(Self.k(f.height)) mosaic").font(.system(size: 9.5, weight: .bold))
                             .padding(.horizontal, 5).padding(.vertical, 1.5)

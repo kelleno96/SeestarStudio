@@ -31,8 +31,12 @@ struct ObjectInspector: View {
     /// Set times: (old, new, keepPlanned) as in `PlanModel.changeSlot`, and back to the planner's choice.
     var onSlot: (TimeSlot?, TimeSlot?, Bool) -> Void = { _, _, _ in }
     var onClearSlots: () -> Void = {}
+    /// This target's sub-length stretches, as a whole replacement list (empty = the run's sub length all night).
+    var onSegments: ([ExposureSegment]) -> Void = { _ in }
 
     var equatorial: Bool { model.live.equatorialMount }
+    /// The run's own sub length, so the stretches are shown against what they change.
+    var runExposure: Double { model.runner.settings.exposure }
 
     /// Altitude, clear flag per step of the night.
     var series: (start: Date, step: TimeInterval, alt: [Double], clear: [Bool])? {
@@ -73,6 +77,8 @@ struct ObjectInspector: View {
                 if let plan, item.planned || item.pick != nil {
                     WhenSection(name: item.name, slots: item.pick?.slots ?? [], plan: plan, time: time,
                                 onSlot: onSlot, onClear: onClearSlots)
+                    SubLengthSection(segments: item.pick?.exposureSegments ?? [], plan: plan, runExposure: runExposure,
+                                     onChange: onSegments)
                 }
                 facts(h)
                 if let why = info?.why ?? item.suggestion?.why, !why.isEmpty {
@@ -310,14 +316,6 @@ struct WhenSection: View {
         }
     }
 
-    /// Minutes after the night's noon for a clock time, whatever day the picker put it on.
-    func nightMinutes(_ d: Date) -> Double {
-        let c = Calendar.current.dateComponents([.hour, .minute], from: d)
-        var m = Double((c.hour ?? 0) * 60 + (c.minute ?? 0) - 720)
-        if m < 0 { m += 1440 }
-        return m
-    }
-
     func edge(_ s: TimeSlot, start: Bool) -> Binding<Date> {
         Binding(get: { start ? s.dates(noon: noon).start : s.dates(noon: noon).end }, set: { d in
             var n = s
@@ -344,5 +342,94 @@ struct WhenSection: View {
         }
         from = min(from, night.to - 10)
         return TimeSlot(from: from, to: min(night.to, from + max(10, length)))
+    }
+}
+
+/// A clock time as minutes after the night's noon, whatever day the picker put it on.
+private func nightMinutes(_ d: Date) -> Double {
+    let c = Calendar.current.dateComponents([.hour, .minute], from: d)
+    var m = Double((c.hour ?? 0) * 60 + (c.minute ?? 0) - 720)
+    if m < 0 { m += 1440 }
+    return m
+}
+
+/// Sub lengths for stretches of the night — 10 s to start with, longer once it's high — on top of the run's
+/// one sub length. A stretch covers its own start and not its end, so two that meet hand over cleanly.
+struct SubLengthSection: View {
+    let segments: [ExposureSegment]
+    let plan: NightPlan
+    /// The run's sub length, for everything no stretch covers.
+    let runExposure: Double
+    var onChange: ([ExposureSegment]) -> Void
+
+    var noon: Date { TimeSlot.noon(of: plan.start) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                PlanLabel("Sub length")
+                Spacer()
+                if !segments.isEmpty {
+                    Button("Use the run's length") { onChange([]) }
+                        .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                }
+            }
+            ForEach(segments.indices, id: \.self) { i in
+                HStack(spacing: 6) {
+                    DatePicker("From", selection: edge(i, start: true), displayedComponents: .hourAndMinute).labelsHidden()
+                    Text("–").foregroundStyle(Theme.muted)
+                    DatePicker("To", selection: edge(i, start: false), displayedComponents: .hourAndMinute).labelsHidden()
+                    Stepper(value: seconds(i), in: 1...600, step: 1) {
+                        Text("\(Int(segments[i].seconds)) s subs").font(.caption.monospacedDigit())
+                    }.fixedSize()
+                    Spacer()
+                    Button { remove(i) } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(Theme.faint).help("Remove this stretch")
+                }
+            }
+            Button { add() } label: { Label(segments.isEmpty ? "Set a stretch" : "Add another stretch", systemImage: "plus") }
+                .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+            Text(segments.isEmpty
+                 ? "Shot at the run's sub length (\(Int(runExposure)) s) all night. Set a stretch to change it for part of the night — 10 s to start, then longer."
+                 : "Only these stretches change; everywhere else it's shot at the run's sub length (\(Int(runExposure)) s).")
+                .font(.caption2).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// A stretch's edge, as a clock time: keep it at least a minute long, so the schedule stays usable.
+    func edge(_ i: Int, start: Bool) -> Binding<Date> {
+        Binding(get: {
+            let s = segments[i]
+            return start ? s.slot.dates(noon: noon).start : s.slot.dates(noon: noon).end
+        }, set: { d in
+            var all = segments
+            var m = nightMinutes(d)
+            if start {
+                all[i].from = m
+                if all[i].to <= m + 1 { all[i].to = m + max(10, segments[i].minutes) }
+            } else {
+                all[i].to = m
+                if m <= all[i].from + 1 { all[i].to = all[i].from + 10 }
+            }
+            onChange(all)
+        })
+    }
+
+    func seconds(_ i: Int) -> Binding<Double> {
+        Binding(get: { segments[i].seconds }, set: { v in
+            var all = segments
+            all[i].seconds = min(600, max(1, v.rounded()))
+            onChange(all)
+        })
+    }
+
+    func remove(_ i: Int) { onChange(segments.enumerated().filter { $0.offset != i }.map(\.element)) }
+
+    /// A new stretch: after the last one (or from the time cursor), up to an hour long, and inside the night.
+    func add() {
+        let night = TimeSlot(from: plan.start, to: plan.end, noon: noon)
+        var from = segments.map(\.to).max() ?? (plan.start.timeIntervalSince(noon) / 60)
+        from = min(max(from, night.from), night.to - 10)
+        onChange(ExposureSegment.normalized(segments + [ExposureSegment(from: from, to: min(night.to, from + 60), seconds: runExposure)]))
     }
 }

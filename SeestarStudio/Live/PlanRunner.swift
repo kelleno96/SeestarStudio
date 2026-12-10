@@ -62,6 +62,10 @@ final class PlanRunner {
     private var panelIndex: [String: Int] = [:]
     private var panelSince: Date?
     private var currentPanel: Int?
+    /// The sub length each target has been shot at, so a change mid-night is worth saying out loud.
+    private var subLengths: [String: Double] = [:]
+    /// Noon of the night being run: a target's sub-length stretches are counted from it, like its set times.
+    private var runNoon: Date?
     /// How long each mosaic panel is shot before moving to the next; panels take turns all night.
     static let panelDwell: TimeInterval = 10 * 60
     /// "M31 · panel 2 of 4" while shooting a mosaic.
@@ -80,6 +84,13 @@ final class PlanRunner {
         case .lp: "LP"
         case .lpThenIR: d.timeIntervalSince(started ?? d) < settings.lpHours * 3600 ? "LP" : "IR"
         }
+    }
+
+    /// The sub length for a target right now: the stretch of its own schedule covering this moment ("10 s for
+    /// the first hour, then 60 s"), or the run's sub length when it has none.
+    func exposureSeconds(for target: String?, at d: Date = Date()) -> Double {
+        let noon = runNoon ?? TimeSlot.noon(of: d)
+        return SubLength.pick(target.flatMap { runTargets[$0]?.exposureSegments }, at: d, noon: noon, fallback: settings.exposure)
     }
 
     /// Temperature range your darks cover at the run's gain.
@@ -116,6 +127,7 @@ final class PlanRunner {
         state = .running; started = Date(); framesSaved = 0; framesByTarget = [:]; currentTarget = nil
         stacks = [:]; stackPreview = nil; stackTarget = nil; stackFrames = 0; stackRejected = 0; stackSeconds = 0
         darksWanted = nil; takingDarks = nil; filterIndex = nil; filterName = nil
+        runNoon = TimeSlot.noon(of: plan.start); subLengths = [:]
         refreshDarks()
         closeWhenStopped = true
         // Keep the Mac awake all night; a sleeping Mac can't close the arm.
@@ -238,13 +250,22 @@ final class PlanRunner {
                 needsRecentre = false
             }
             let remaining = block.end.timeIntervalSinceNow
-            if remaining < settings.exposure + 2 {          // not enough time for another full sub
+            // This target's sub length for this moment (not the moment the loop started: a slew or a set of
+            // darks may have carried past the end of a stretch): its own stretch, else the run's setting.
+            let sub = exposureSeconds(for: block.target)
+            if subLengths[block.target] != sub {
+                if let prev = subLengths[block.target] {
+                    live.note("\(block.target): subs now \(sub.formatted()) s (was \(prev.formatted()) s)")
+                }
+                subLengths[block.target] = sub
+            }
+            if remaining < sub + 2 {          // not enough time for another full sub
                 try await Task.sleep(for: .seconds(max(0.5, remaining)))
                 continue
             }
-            activity = "\(block.target)\(filterName.map { " (\($0))" } ?? ""): exposing \(settings.exposure.formatted()) s (frame \(framesByTarget[block.target, default: 0] + 1))"
+            activity = "\(block.target)\(filterName.map { " (\($0))" } ?? ""): exposing \(sub.formatted()) s (frame \(framesByTarget[block.target, default: 0] + 1))"
             do {
-                let e = try await rig.expose(.telephoto, seconds: settings.exposure, gain: settings.gain, object: block.target)
+                let e = try await rig.expose(.telephoto, seconds: sub, gain: settings.gain, object: block.target)
                 consecutiveFailures = 0
                 // The camera can't expose while we're downloading, so start the next sub right away and do
                 // the saving, preview and plate-solve check in parallel with it.
