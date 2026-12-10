@@ -286,7 +286,7 @@ struct AllSkyChart: View {
     }
 
     static func altAz(_ p: CGPoint, c: CGPoint, R: Double) -> AltAz {
-        let dx = p.x - c.x, dy = p.y - c.y
+        let dx = Double(p.x - c.x), dy = Double(p.y - c.y)   // Double, not CGFloat: older Swift finds `*` ambiguous
         return AltAz(alt: 90 * (1 - hypot(dx, dy) / R), az: Astro.norm360(atan2(-dx, -dy) * 180 / .pi))
     }
 

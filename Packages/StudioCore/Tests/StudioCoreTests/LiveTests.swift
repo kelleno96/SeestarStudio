@@ -491,6 +491,11 @@ final class SetTimesTests: XCTestCase {
     let site = Site(latitude: 37.34, longitude: -121.64)
     let now = ISO8601DateFormatter().date(from: "2026-12-09T03:00:00Z")!    // 7 pm PST
 
+    // Slots are minutes past local noon, so run these as if at the site: CI machines are on UTC.
+    private var savedZone: TimeZone!
+    override func setUp() { savedZone = NSTimeZone.default; NSTimeZone.default = TimeZone(identifier: "America/Los_Angeles")! }
+    override func tearDown() { NSTimeZone.default = savedZone }
+
     func testSlotMath() {
         let m = TimeSlot.merged([TimeSlot(from: 600, to: 660), TimeSlot(from: 650, to: 700), TimeSlot(from: 800, to: 820)])
         XCTAssertEqual(m, [TimeSlot(from: 600, to: 700), TimeSlot(from: 800, to: 820)])
