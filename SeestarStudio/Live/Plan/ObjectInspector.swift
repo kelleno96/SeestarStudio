@@ -28,6 +28,9 @@ struct ObjectInspector: View {
     var onRemove: () -> Void
     var onSkip: (() -> Void)?
     var onFraming: (Framing?) -> Void
+    /// Set times: (old, new, keepPlanned) as in `PlanModel.changeSlot`, and back to the planner's choice.
+    var onSlot: (TimeSlot?, TimeSlot?, Bool) -> Void = { _, _, _ in }
+    var onClearSlots: () -> Void = {}
 
     var equatorial: Bool { model.live.equatorialMount }
 
@@ -52,7 +55,7 @@ struct ObjectInspector: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header
-                FramingEditor(coord: item.coord, objectSize: info?.size, frameAngle: frameAngle, equatorial: equatorial, when: time,
+                FramingEditor(coord: item.coord, objectSize: info?.size, frameAngle: frameAngle, equatorial: Bindable(model.live).equatorialMount, when: time,
                               framing: Binding(get: { item.pick?.framing }, set: { onFraming($0) }))
                 if let s = series {
                     VStack(alignment: .leading, spacing: 6) {
@@ -66,6 +69,10 @@ struct ObjectInspector: View {
                                       color: item.color, time: $time)
                             .frame(height: 130)
                     }
+                }
+                if let plan, item.planned || item.pick != nil {
+                    WhenSection(name: item.name, slots: item.pick?.slots ?? [], plan: plan, time: time,
+                                onSlot: onSlot, onClear: onClearSlots)
                 }
                 facts(h)
                 if let why = info?.why ?? item.suggestion?.why, !why.isEmpty {
@@ -247,5 +254,95 @@ struct AltitudeChart: View {
                 time = start.addingTimeInterval(total * Double(min(1, max(0, g.location.x / W))))
             })
         }
+    }
+}
+
+/// When to image it: the planner's choice, or times you set (as many as you like).
+struct WhenSection: View {
+    let name: String
+    let slots: [TimeSlot]
+    let plan: NightPlan
+    let time: Date
+    var onSlot: (TimeSlot?, TimeSlot?, Bool) -> Void
+    var onClear: () -> Void
+
+    var noon: Date { TimeSlot.noon(of: plan.start) }
+    var blocks: [PlanBlock] { plan.blocks.filter { $0.target == name } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                PlanLabel("When")
+                Spacer()
+                if !slots.isEmpty {
+                    Button("Let the planner choose") { onClear() }
+                        .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                }
+            }
+            if slots.isEmpty {
+                Text(blocks.isEmpty ? "The planner hasn't found it a slot tonight."
+                                    : "Planner's choice: " + blocks.map { "\(Fmt.time($0.start))–\(Fmt.time($0.end))" }.joined(separator: ", "))
+                    .font(.callout).foregroundStyle(Theme.muted)
+            } else {
+                ForEach(slots, id: \.self) { s in
+                    HStack(spacing: 6) {
+                        DatePicker("From", selection: edge(s, start: true), displayedComponents: .hourAndMinute).labelsHidden()
+                        Text("–").foregroundStyle(Theme.muted)
+                        DatePicker("To", selection: edge(s, start: false), displayedComponents: .hourAndMinute).labelsHidden()
+                        Text(Fmt.hm(s.minutes)).font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
+                        Spacer()
+                        Button { onSlot(s, nil, false) } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundStyle(Theme.faint).help("Remove this time")
+                    }
+                }
+            }
+            HStack(spacing: 14) {
+                Button { onSlot(nil, suggestion(), false) } label: { Label(slots.isEmpty ? "Set a time" : "Add another time", systemImage: "plus") }
+                if slots.isEmpty && !blocks.isEmpty {
+                    Button("Keep the planned times") { onSlot(nil, nil, true) }
+                }
+            }
+            .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+            Text(slots.isEmpty
+                 ? "Set a time and it's imaged only then; everything else is planned around it. You can also drag on its row in the Schedule."
+                 : "Imaged only at these times; everything else is planned around them. Drag them on the Schedule too.")
+                .font(.caption2).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Minutes after the night's noon for a clock time, whatever day the picker put it on.
+    func nightMinutes(_ d: Date) -> Double {
+        let c = Calendar.current.dateComponents([.hour, .minute], from: d)
+        var m = Double((c.hour ?? 0) * 60 + (c.minute ?? 0) - 720)
+        if m < 0 { m += 1440 }
+        return m
+    }
+
+    func edge(_ s: TimeSlot, start: Bool) -> Binding<Date> {
+        Binding(get: { start ? s.dates(noon: noon).start : s.dates(noon: noon).end }, set: { d in
+            var n = s
+            let m = nightMinutes(d)
+            if start { n.from = m; if n.to <= n.from + 5 { n.to = n.from + s.minutes } }
+            else { n.to = m; if n.to <= n.from + 5 { n.to = n.from + 10 } }
+            if n != s { onSlot(s, n, false) }
+        })
+    }
+
+    /// A new time: the next clear stretch from the time cursor (up to an hour), else an hour from the cursor.
+    func suggestion() -> TimeSlot {
+        let night = TimeSlot(from: plan.start, to: plan.end, noon: noon)
+        let at = time < plan.start || time > plan.end ? plan.start : time
+        var from = (TimeSlot(from: at, to: at, noon: noon).from / 5).rounded() * 5
+        var length = 60.0
+        if let vis = plan.visibility[name] {
+            let i0 = max(0, Int(at.timeIntervalSince(plan.start) / plan.step))
+            if let i = (i0..<vis.count).first(where: { k in vis[k] >= plan.minClear && !slots.contains { $0.from <= night.from + Double(k) * plan.step / 60 && night.from + Double(k) * plan.step / 60 < $0.to } }) {
+                var k = i; while k < vis.count, vis[k] >= plan.minClear { k += 1 }
+                from = night.from + Double(i) * plan.step / 60
+                length = min(60, Double(k - i) * plan.step / 60)
+            }
+        }
+        from = min(from, night.to - 10)
+        return TimeSlot(from: from, to: min(night.to, from + max(10, length)))
     }
 }

@@ -68,8 +68,36 @@ final class LiveModel {
 
     // MARK: Connection
 
-    /// Is the scope on an equatorial wedge? Remembered from the last connection, for framing offline.
-    var equatorialMount: Bool { rig?.polarAligned ?? UserDefaults.standard.bool(forKey: "mountEquatorial") }
+    /// Plan mode frames targets for this mount: equatorial wedge or alt-az. Set from the scope
+    /// on each connection and switchable by hand for planning; a run always uses what the scope reports.
+    var equatorialMount: Bool = UserDefaults.standard.bool(forKey: "mountEquatorial") {
+        didSet { UserDefaults.standard.set(equatorialMount, forKey: "mountEquatorial") }
+    }
+
+    // MARK: Location
+
+    /// Where the scope is, as the Seestar reports it (its app sets it from your phone) or as saved with the sky map.
+    var scopeSite: Site? { status?.site ?? horizon?.site }
+    /// A location typed in Settings, for planning before the scope has ever connected (or instead of its own).
+    var manualSite: Site? = LiveModel.loadManualSite() {
+        didSet {
+            let d = UserDefaults.standard
+            if let s = manualSite { d.set(s.latitude, forKey: "siteLatitude"); d.set(s.longitude, forKey: "siteLongitude") }
+            else { d.removeObject(forKey: "siteLatitude"); d.removeObject(forKey: "siteLongitude") }
+        }
+    }
+    var useManualSite = UserDefaults.standard.bool(forKey: "siteUseManual") {
+        didSet { UserDefaults.standard.set(useManualSite, forKey: "siteUseManual") }
+    }
+    /// The location planning uses: the scope's, unless you've chosen your own (either fills in for the other).
+    var site: Site? { useManualSite ? (manualSite ?? scopeSite) : (scopeSite ?? manualSite) }
+
+    static func loadManualSite() -> Site? {
+        let d = UserDefaults.standard
+        guard let la = d.object(forKey: "siteLatitude") as? Double, let lo = d.object(forKey: "siteLongitude") as? Double,
+              abs(la) <= 90, abs(lo) <= 180 else { return nil }
+        return Site(latitude: la, longitude: lo)
+    }
 
     func connect() {
         guard phase != .connecting, phase != .connected else { return }
@@ -87,7 +115,7 @@ final class LiveModel {
                 do {
                     try await r.connect()
                     rig = r; rigName = r.name; filterNames = r.filterNames; host = server.host
-                    UserDefaults.standard.set(r.polarAligned, forKey: "mountEquatorial")   // plan mode frames targets offline too
+                    equatorialMount = r.polarAligned   // plan mode frames targets offline too
                     UserDefaults.standard.set(server.host, forKey: "alpacaHost")
                     UserDefaults.standard.set(server.port, forKey: "alpacaPort")
                     phase = .connected
@@ -195,21 +223,29 @@ final class LiveModel {
 
     // MARK: Horizon survey (moves the arm all around the sky)
 
-    func startSurvey() {
+    /// `resume` continues the unfinished sweep in `unfinishedSurvey`: its frames are kept and only the missing
+    /// pointings are shot (the scope must not have been moved since).
+    func startSurvey(resume: Bool = false) {
         guard let rig, !surveying else { return }
+        let resumeDir = resume ? unfinishedSurvey : nil
+        if resume && resumeDir == nil { return }
         surveying = true
+        surveyEnded = nil
         busy = "Mapping the sky"
-        note("Sky survey started: \(HorizonSurvey.plan().count) wide-angle frames")
-        let previous = horizon
-        let framesDir = surveyFolder?.appendingPathComponent(Self.stamp())
+        note(resumeDir.map { "Resuming the sky survey in \($0.lastPathComponent)" } ?? "Sky survey started: \(HorizonSurvey.plan().count) wide-angle frames")
+        // Hand edits come from the saved map: the one on screen may be an unfinished sweep's preview.
+        let previous = horizonURL.flatMap(HorizonMap.load) ?? horizon
+        let framesDir = resumeDir ?? surveyFolder?.appendingPathComponent(Self.stamp())
         surveyTask = Task {
             defer { surveying = false; if busy == "Mapping the sky" { busy = nil } }
             do {
                 let segmenter = modelInstalled ? try? SkySegmenter(weightsURL: SkyModel.localURL) : nil
-                let r = try await HorizonSurvey.run(rig: rig, previous: previous, saveFramesTo: framesDir, segmenter: segmenter) { p in
+                let r = try await HorizonSurvey.run(rig: rig, previous: previous, saveFramesTo: framesDir, resume: resumeDir != nil,
+                                                    segmenter: segmenter) { p in
                     Task { @MainActor in
                         self.surveyProgress = p
                         if let m = p.map { self.horizon = m }
+                        if let pano = p.panorama { self.showPanorama(pano) }
                     }
                 }
                 horizon = r.map
@@ -218,9 +254,11 @@ final class LiveModel {
                 note(String(format: "Sky map finished — %.0f%% of the sky covered%@", r.map.coverage * 100,
                             r.segmented ? "" : " (brightness only: download the sky model for better night maps)"))
             } catch is CancellationError {
-                note("Sky survey stopped")
+                note("Sky survey stopped — \"Continue survey\" picks up where it left off")
+                surveyEnded = "Stopped after \(savedFrameCount) of \(HorizonSurvey.plan().count) frames. Continue to finish it — don't move the scope first."
             } catch {
                 note("Sky survey failed: \(error.localizedDescription)", error: true)
+                surveyEnded = "Failed after \(savedFrameCount) of \(HorizonSurvey.plan().count) frames: \(error.localizedDescription). Continue to finish it — don't move the scope first."
             }
             surveyProgress = nil
         }
@@ -236,6 +274,20 @@ final class LiveModel {
               let subs = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
         return subs.filter { $0.hasDirectoryPath }.sorted { $0.lastPathComponent < $1.lastPathComponent }.last
     }
+
+    /// The last sweep, if it never got to build a map: its newest frame is newer than the saved map.
+    var unfinishedSurvey: URL? {
+        guard let dir = lastSurveyFrames else { return nil }
+        let frames = HorizonSurvey.savedFrames(in: dir)
+        guard !frames.isEmpty else { return nil }
+        func modified(_ u: URL) -> Date? { (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate }
+        let newest = frames.compactMap { modified($0.1) }.max() ?? .distantPast
+        guard let mapURL = horizonURL, let mapDate = modified(mapURL) else { return dir }
+        return newest > mapDate ? dir : nil
+    }
+    private var savedFrameCount: Int { unfinishedSurvey.map { HorizonSurvey.savedFrames(in: $0).count } ?? 0 }
+    /// Why the last sweep ended early, shown by the survey controls until the next one starts.
+    var surveyEnded: String?
 
     /// Re-map from the last sweep's saved frames — no arm movement. Hand edits are kept.
     func rebuildFromLastSurvey() {
@@ -263,7 +315,19 @@ final class LiveModel {
         }
     }
 
+    /// Live view of the stitch during a sweep. Renders off the main thread; a newer frame supersedes an older render.
+    private var panoramaRenderSerial = 0
+    func showPanorama(_ pano: SkyPanorama) {
+        panoramaRenderSerial += 1
+        let serial = panoramaRenderSerial
+        Task {
+            let img = await Task.detached(priority: .utility) { pano.displayImage() }.value
+            if serial == panoramaRenderSerial, surveying, let img { panorama = img }
+        }
+    }
+
     func savePanorama(_ pano: SkyPanorama) async {
+        panoramaRenderSerial += 1   // drop any live render still in flight
         guard !pano.isEmpty else { return }
         let img = await Task.detached(priority: .userInitiated) { pano.displayImage() }.value
         panorama = img

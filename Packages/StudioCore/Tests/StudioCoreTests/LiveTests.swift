@@ -37,7 +37,7 @@ final class LiveTests: XCTestCase {
     func testPolaris() {
         let site = Site(latitude: 37.3414, longitude: -121.6429)
         let h = Astro.altAz(SkyCoord(ra: 37.95, dec: 89.264), site: site, date: Date())
-        XCTAssertEqual(h.alt, 37.36, accuracy: 0.8)
+        XCTAssertEqual(h.alt, 37.34, accuracy: 0.8)
         XCTAssertTrue(h.az < 2 || h.az > 358)
     }
 
@@ -165,7 +165,7 @@ final class RigStatusTests: XCTestCase {
     func testArmClosedCoversEquatorialPark() {
         var equatorialPark = RigStatus()
         equatorialPark.atHome = true
-        equatorialPark.altitude = -37.36
+        equatorialPark.altitude = -37.34
         XCTAssertTrue(equatorialPark.armClosed)
         var altAzPark = RigStatus()
         altAzPark.altitude = -89.9
@@ -282,9 +282,9 @@ final class DarkNeedTests: XCTestCase {
 
     /// Measured on the 2026-12-06 equatorial sweep: east of the meridian the image is rolled one way, west the other.
     func testParallacticAngle() {
-        XCTAssertEqual(Astro.parallacticAngle(AltAz(alt: 18, az: 180), latitude: 37.36), 0, accuracy: 1e-6)
-        XCTAssertEqual(Astro.parallacticAngle(AltAz(alt: 18, az: 30), latitude: 37.36), -47, accuracy: 1)
-        XCTAssertEqual(Astro.parallacticAngle(AltAz(alt: 18, az: 330), latitude: 37.36), 47, accuracy: 1)
+        XCTAssertEqual(Astro.parallacticAngle(AltAz(alt: 18, az: 180), latitude: 37.34), 0, accuracy: 1e-6)
+        XCTAssertEqual(Astro.parallacticAngle(AltAz(alt: 18, az: 30), latitude: 37.34), -47, accuracy: 1)
+        XCTAssertEqual(Astro.parallacticAngle(AltAz(alt: 18, az: 330), latitude: 37.34), 47, accuracy: 1)
     }
 
     /// A frame shot on an equatorial wedge is rolled; once de-rotated it must classify like the upright one —
@@ -484,5 +484,85 @@ final class TonightTests: XCTestCase {
         let r = AutoPlanner.plan(site: site, horizon: nil, now: now, pinned: [m31])
         XCTAssertTrue(r.picks.contains { $0.target.name == "M 31" })
         XCTAssertFalse(r.picks.contains { $0.target.name == "M31" })
+    }
+}
+
+final class SetTimesTests: XCTestCase {
+    let site = Site(latitude: 37.34, longitude: -121.64)
+    let now = ISO8601DateFormatter().date(from: "2026-12-09T03:00:00Z")!    // 7 pm PST
+
+    func testSlotMath() {
+        let m = TimeSlot.merged([TimeSlot(from: 600, to: 660), TimeSlot(from: 650, to: 700), TimeSlot(from: 800, to: 820)])
+        XCTAssertEqual(m, [TimeSlot(from: 600, to: 700), TimeSlot(from: 800, to: 820)])
+        let cut = TimeSlot.subtract([TimeSlot(from: 600, to: 700)], TimeSlot(from: 630, to: 640))
+        XCTAssertEqual(cut, [TimeSlot(from: 600, to: 630), TimeSlot(from: 640, to: 700)])
+        // A night that starts after midnight still belongs to the evening before.
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let lateStart = ISO8601DateFormatter().date(from: "2026-12-09T09:30:00Z")!      // 01:30 local
+        let noon = TimeSlot.noon(of: lateStart, calendar: cal)
+        XCTAssertEqual(lateStart.timeIntervalSince(noon) / 60, 810, accuracy: 0.01)
+    }
+
+    /// A target with set times is imaged exactly then; others fill the rest, and twice works.
+    func testSetTimesAreHonoured() {
+        let noon = TimeSlot.noon(of: now)
+        // M31 high in the evening; M42 later. Ask for M42 early (behind nothing: no sky map) and again later.
+        let slotA = TimeSlot(from: 10 * 60, to: 11 * 60)        // 22:00–23:00
+        let slotB = TimeSlot(from: 13 * 60, to: 13 * 60 + 30)   // 01:00–01:30
+        let m42 = PlanTarget(name: "M42", coord: SkyCoord(ra: 83.82, dec: -5.39), slots: [slotA, slotB])
+        let m31 = PlanTarget(name: "M31", coord: SkyCoord(ra: 10.68, dec: 41.27), wantedMinutes: 600)
+        let p = NightPlanner.plan(targets: [m31, m42], site: site, horizon: nil, now: now)
+        let m42Blocks = p.blocks.filter { $0.target == "M42" }
+        XCTAssertEqual(m42Blocks.count, 2)
+        XCTAssertEqual(m42Blocks[0].start.timeIntervalSince(slotA.dates(noon: noon).start), 0, accuracy: 1)
+        XCTAssertEqual(m42Blocks[0].end.timeIntervalSince(slotA.dates(noon: noon).end), 0, accuracy: 1)
+        XCTAssertEqual(m42Blocks[1].minutes, 30, accuracy: 0.01)
+        // M31 never overlaps M42's times, and blocks come in time order.
+        for b in p.blocks where b.target == "M31" {
+            for f in m42Blocks { XCTAssertTrue(b.end <= f.start || b.start >= f.end) }
+        }
+        XCTAssertTrue(p.blocks.contains { $0.target == "M31" })
+        XCTAssertEqual(p.blocks.map(\.start), p.blocks.map(\.start).sorted())
+        // The auto planner keeps your set times too.
+        let r = AutoPlanner.plan(site: site, horizon: nil, now: now, pinned: [m42])
+        XCTAssertEqual(r.plan.blocks.filter { $0.target == "M42" }.count, 2)
+    }
+
+    /// Set times are kept to the minute even when the planner's grid doesn't line up with them.
+    func testSetTimesAreExactOffGrid() {
+        let start = now.addingTimeInterval(7 * 60)                    // grid steps at :07, :12, …
+        let noon = TimeSlot.noon(of: start)
+        let slot = TimeSlot(from: 11 * 60, to: 12 * 60)                // 23:00–00:00
+        let m42 = PlanTarget(name: "M42", coord: SkyCoord(ra: 83.82, dec: -5.39), slots: [slot])
+        let m31 = PlanTarget(name: "M31", coord: SkyCoord(ra: 10.68, dec: 41.27), wantedMinutes: 600)
+        let p = NightPlanner.plan(targets: [m31, m42], site: site, horizon: nil, now: start)
+        let b = p.blocks.first { $0.target == "M42" }!
+        XCTAssertEqual(b.start.timeIntervalSince(slot.dates(noon: noon).start), 0, accuracy: 1)
+        XCTAssertEqual(b.end.timeIntervalSince(slot.dates(noon: noon).end), 0, accuracy: 1)
+        for o in p.blocks where o.target == "M31" { XCTAssertTrue(o.end <= b.start || o.start >= b.end) }
+    }
+}
+
+final class CameraFieldTests: XCTestCase {
+    /// A 2160 × 3840 frame solved at 2.243″/px (a wide-field Seestar) is about 81′ × 144′; an S50's
+    /// 1080 × 1920 at 2.39″ is the familiar 43′ × 77′.
+    func testFieldFromSolve() {
+        let wide = CameraField(width: 2160, height: 3840, arcsecPerPixel: 2.243)
+        XCTAssertEqual(wide.short, 80.7, accuracy: 0.2)
+        XCTAssertEqual(wide.long, 143.6, accuracy: 0.2)
+        let s50 = CameraField(width: 1920, height: 1080, arcsecPerPixel: 2.39)
+        XCTAssertEqual(s50.short, 43.0, accuracy: 0.2)
+        XCTAssertEqual(s50.long, 76.5, accuracy: 0.2)
+        XCTAssertEqual(CameraField.s50.radius, 0.74, accuracy: 0.01)
+    }
+
+    /// Framing follows the measured field.
+    func testFramingUsesMeasuredField() {
+        defer { CameraField.override(nil) }
+        CameraField.override(CameraField(short: 80.7, long: 143.6))
+        let f = Framing(width: 2, height: 2)
+        XCTAssertEqual(f.size.w, 80.7 * 1.88, accuracy: 0.1)
+        XCTAssertEqual(f.size.h, 143.6 * 1.88, accuracy: 0.1)
+        XCTAssertEqual(f.layout().count, 4)
     }
 }

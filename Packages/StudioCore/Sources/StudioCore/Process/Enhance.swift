@@ -134,19 +134,57 @@ public enum Sharpen {
             let corr = GPU.shared.gaussianBlur(ratio, sigma: sigma)
             for i in 0..<est.data.count { est.data[i] = min(est.data[i] * corr.data[i], 4) }
         }
-        // Mask: deconvolve only where there is signal (avoids amplifying sky noise); protect saturated cores.
+        // Mask: deconvolve only where there is signal (avoids amplifying sky noise).
         let snr = GPU.shared.gaussianBlur(lum, sigma: 2)
+        let (protect, exclude) = starSupport(lum, psfSigma: Double(sigma))
         var out = img
         let n = img.planeSize
         for i in 0..<n {
             let s = (snr.data[i] - bg.median) / (6 * bg.noise)
-            var m = min(1, max(0, s - 0.5)) * o.deconvStrength
-            if lum.data[i] > 0.9 { m = 0 }
+            let m = min(1, max(0, s - 0.5)) * o.deconvStrength * (1 - exclude[i])
             let l = max(lum.data[i], floorV)
-            let k = 1 + m * (est.data[i] / l - 1)
+            var k = 1 + m * (est.data[i] / l - 1)
+            // Deringing: around a star RL pulls the halo into the core and overshoots, digging a dark
+            // moat (and, since the gain is shared by R, G and B, exposing the chromatic halo as a coloured
+            // ring). There the gain may only brighten: the core tightens, the halo is never dug out.
+            if k < 1 { k = 1 - (1 - k) * (1 - protect[i]) }
             for c in 0..<img.channels { out.data[c * n + i] *= max(0, k) }
         }
         return out
+    }
+
+    /// Where RL rings: a disc around every star out to where its profile sinks into the noise, with a
+    /// feathered edge. `protect` (all stars) forbids darkening; `exclude` (saturated stars, whose clipped
+    /// cores RL can't model) turns deconvolution off.
+    static func starSupport(_ lum: Image, psfSigma: Double) -> (protect: [Float], exclude: [Float]) {
+        let w = lum.width, h = lum.height
+        var protect = [Float](repeating: 0, count: w * h), exclude = protect
+        let (stars, bg) = StarDetector.detect(lum, sigma: 5, maxStars: 5000)
+        let noise = Double(max(bg.noise, 1e-7))
+        let feather = max(2, 1.2 * psfSigma)
+        for st in stars {
+            // Peak from the flux (a saturated star's measured peak is clipped), then the radius at which a
+            // Gaussian of that peak falls to 2σ of sky noise; RL's moat sits just inside it.
+            // Off-axis stars can be wider than the median PSF, so each star is sized by its own width.
+            let sg = max(psfSigma, st.saturated ? psfSigma : st.fwhm / 2.3548)
+            let peak = max(st.peak, st.flux / (2 * .pi * sg * sg))
+            guard peak > 4 * noise else { continue }
+            var r = sg * sqrt(2 * log(peak / (2 * noise)))
+            if st.saturated { r = max(r * 2, 2.5 * st.fwhm) }   // flux of a clipped star is underestimated
+            r = max(r, 1.5 * sg)
+            let R = r + feather, x0 = Int(st.x), y0 = Int(st.y), ri = Int(ceil(R))
+            for y in max(0, y0 - ri)...min(h - 1, y0 + ri) {
+                for x in max(0, x0 - ri)...min(w - 1, x0 + ri) {
+                    let d = ((Double(x) - st.x) * (Double(x) - st.x) + (Double(y) - st.y) * (Double(y) - st.y)).squareRoot()
+                    guard d < R else { continue }
+                    let v = Float(d <= r ? 1 : 0.5 + 0.5 * cos(.pi * (d - r) / feather))
+                    let i = y * w + x
+                    protect[i] = max(protect[i], v)
+                    if st.saturated { exclude[i] = max(exclude[i], v) }
+                }
+            }
+        }
+        return (protect, exclude)
     }
 
     /// Boost small/medium wavelet layers of the luminance (nonlinear stage).
@@ -419,6 +457,13 @@ public enum Tone {
                             let sat = mx > 0 ? (mx - mn) / mx : 0
                             let f = o.saturation + o.vibrance * (1 - sat)
                             r = l + (r - l) * f; g = l + (g - l) * f; b = l + (b - l) * f
+                            // Keep the boost in gamut: near the top a boosted channel would clip (and the
+                            // hue with it), so shrink the chroma just enough, keeping luminance and hue.
+                            let top = max(r, g, b)
+                            if top > 1 && l < 1 {
+                                let k = (1 - l) / (top - l)
+                                r = l + (r - l) * k; g = l + (g - l) * k; b = l + (b - l) * k
+                            }
                             if o.hueShift != 0 { let q = hueRotate([r, g, b], o.hueShift); r = q[0]; g = q[1]; b = q[2] }
                             O[i] = finish(r); O[n + i] = finish(g); O[2 * n + i] = finish(b)
                         } else {

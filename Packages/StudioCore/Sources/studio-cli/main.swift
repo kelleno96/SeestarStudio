@@ -377,3 +377,92 @@ if args.count > 1 && args[1] == "darkmodel" {
         print("model better: all-pixels \(wins)/\(vs.count), hot-pixels \(hot)/\(vs.count); mean all \(String(format: "%.1f vs %.1f", vs.map(\.modelRMS).reduce(0,+)/Double(vs.count), vs.map(\.nearestRMS).reduce(0,+)/Double(vs.count))) hot \(String(format: "%.1f vs %.1f", vs.map(\.modelHotRMS).reduce(0,+)/Double(vs.count), vs.map(\.nearestHotRMS).reduce(0,+)/Double(vs.count)))")
     }
 }
+
+// deconvtest <fit> <out.png>: crops of the brightest stars, deconvolution off (top) vs on (bottom),
+// and the depth of the dark ring RL leaves around them (min of deconv/orig luminance within 4×FWHM).
+if args.count > 3 && args[1] == "deconvtest" {
+    var (img, hdr) = try FITS.read(URL(fileURLWithPath: args[2]))
+    if img.channels == 1, let pat = hdr.bayerPattern { img = GPU.shared.debayer(img, pattern: pat) }
+    let p = StudioPipeline(source: img, header: hdr, solution: nil, scale: 1)
+    var r = EditRecipe(); r.deconvEnabled = false
+    if let it = ProcessInfo.processInfo.environment["ITER"], let v = Int(it) { r.sharpen.iterations = v }
+    if let s = ProcessInfo.processInfo.environment["STRENGTH"], let v = Float(s) { r.sharpen.deconvStrength = v }
+    let off = p.render(r)
+    let linOff = p.renderLinear(r).luminance()
+    p.clearCache(); r.deconvEnabled = true
+    let on = p.render(r)
+    let linOn = p.renderLinear(r).luminance()
+    let (stars, bg) = StarDetector.detect(linOff, sigma: 8, maxStars: 300)
+    let fwhm = StarDetector.metrics(stars: stars, background: bg).fwhm
+    let pick = stars.sorted { $0.flux > $1.flux }.filter { $0.x > 40 && $0.y > 40 && $0.x < Double(img.width - 40) && $0.y < Double(img.height - 40) }
+    // Bright (some saturated) and medium stars.
+    let sel = Array(pick.prefix(4)) + Array(pick.dropFirst(20).prefix(2)) + Array(pick.dropFirst(80).prefix(2))
+    let c = 24, z = 3, cell = 2 * c * z
+    var sheet = Image(width: sel.count * cell, height: 2 * cell, channels: 3, fill: 0)
+    print(String(format: "fwhm %.2f px, bg %.5f, noise %.5f", fwhm, bg.median, bg.noise))
+    for (k, s) in sel.enumerated() {
+        let cx = Int(s.x.rounded()), cy = Int(s.y.rounded())
+        for (row, src) in [off, on].enumerated() {
+            for yy in 0..<cell { for xx in 0..<cell {
+                let px = cx - c + xx / z, py = cy - c + yy / z
+                guard px >= 0, py >= 0, px < src.width, py < src.height else { continue }
+                let ox = k * cell + xx, oy = row * cell + yy
+                for ch in 0..<3 { sheet.data[ch * sheet.planeSize + oy * sheet.width + ox] = src.data[ch * src.planeSize + py * src.width + px] }
+            }}
+        }
+        // Ring depth: radial min of on/off (background-subtracted) between 1 and 4 FWHM.
+        var minRatio: Float = 10, minR = 0.0
+        let rMax = Int(4 * max(fwhm, 2))
+        for dy in -rMax...rMax { for dx in -rMax...rMax {
+            let d = sqrt(Double(dx * dx + dy * dy)); guard d >= fwhm * 0.75, d <= Double(rMax) else { continue }
+            let x = cx + dx, y = cy + dy; guard x >= 0, y >= 0, x < img.width, y < img.height else { continue }
+            let a = linOff.data[y * img.width + x] - bg.median, b = linOn.data[y * img.width + x] - bg.median
+            guard a > 5 * bg.noise else { continue }
+            if b / a < minRatio { minRatio = b / a; minR = d }
+        }}
+        print(String(format: "star %d at (%d,%d) peak %.3f sat %@ fwhm %.2f: min on/off %.2f at r=%.1f", k, cx, cy, s.peak, s.saturated ? "Y" : "n", s.fwhm, minRatio, minR))
+    }
+    try ImageExport.write(ImageExport.cgImage(sheet)!, to: URL(fileURLWithPath: args[3]), type: .png)
+    exit(0)
+}
+
+// satcheck <fit>: where highlights clip, stage by stage (source, colour, stretch).
+if args.count > 2 && args[1] == "satcheck" {
+    var (img, hdr) = try FITS.read(URL(fileURLWithPath: args[2]))
+    if img.channels == 1, let pat = hdr.bayerPattern { img = GPU.shared.debayer(img, pattern: pat) }
+    print("header:", hdr.cards.filter { ["BITPIX", "BZERO", "BSCALE", "DATAMAX", "STACKCNT", "EXPTIME", "GAIN"].contains($0.key) }.map { "\($0.key)=\($0.value)" })
+    func report(_ name: String, _ im: Image) {
+        var line = name.padding(toLength: 10, withPad: " ", startingAt: 0)
+        for c in 0..<im.channels {
+            let p = Array(im.data[(c * im.planeSize)..<((c + 1) * im.planeSize)])
+            let mx = p.max() ?? 0
+            let s = p.sorted()
+            let q = { (f: Double) in s[Int(Double(s.count - 1) * f)] }
+            let atMax = p.filter { $0 >= mx * 0.999 }.count, over1 = p.filter { $0 >= 0.999 }.count
+            line += String(format: " | c%d max %.4f p99.9 %.4f p99.99 %.4f  @max %d  >=1 %d", c, mx, q(0.999), q(0.9999), atMax, over1)
+        }
+        print(line)
+    }
+    report("source", img)
+    let p = StudioPipeline(source: img, header: hdr, solution: nil, scale: 1)
+    var r = EditRecipe(); r.deconvEnabled = false
+    report("linear", p.renderLinear(r))
+    report("render", p.render(r))
+    r.stretch.linked = true; report("linked", p.render(r))
+    r.toneMap.amount = 0; report("no tonemap", p.render(r))
+    if args.count > 3 {   // crops of the brightest region: auto stretch vs arcsinh
+        r.toneMap = ToneMapOptions()
+        let a = p.render(r); r.stretch.mode = .arcsinh; let b = p.render(r)
+        let lum = a.luminance(); var bi = 0
+        let blur = GPU.shared.gaussianBlur(lum, sigma: 40)
+        for i in 0..<blur.data.count where blur.data[i] > blur.data[bi] { bi = i }
+        let cx = bi % a.width, cy = bi / a.width, half = 300
+        let rect = PixelRect(x: max(0, cx - half), y: max(0, cy - half), width: 2 * half, height: 2 * half)
+        let ca = a.cropped(rect), cb = b.cropped(rect)
+        var sheet = Image(width: 2 * ca.width, height: ca.height, channels: 3, fill: 0)
+        for (k, im) in [ca, cb].enumerated() { for c in 0..<3 { for y in 0..<im.height { for x in 0..<im.width {
+            sheet.data[c * sheet.planeSize + y * sheet.width + k * im.width + x] = im.data[c * im.planeSize + y * im.width + x] } } } }
+        try ImageExport.write(ImageExport.cgImage(sheet)!, to: URL(fileURLWithPath: args[3]), type: .png)
+    }
+    exit(0)
+}

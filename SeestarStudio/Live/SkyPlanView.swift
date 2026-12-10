@@ -5,18 +5,18 @@ import StudioCore
 /// trees and roofs, a schedule that fills the night, framing and mosaics, and the run itself.
 struct SkyPlanView: View {
     @Environment(AppModel.self) private var model
-    /// Your own picks; with auto-fill on they're pinned and the app fills the rest of the night around them.
-    @State private var targets: [PlanTarget] = PlanStore.load()
-    @State private var autoFill = UserDefaults.standard.object(forKey: "planAuto") as? Bool ?? true
-    @State private var variety = AutoPlanner.Variety(rawValue: UserDefaults.standard.string(forKey: "planVariety") ?? "") ?? .balanced
-    @State private var skipped = Set(UserDefaults.standard.stringArray(forKey: "planSkipped") ?? [])
-    @State private var avoidMoon = UserDefaults.standard.bool(forKey: "planAvoidMoon")
-    @State private var picks: [AutoPlanner.Pick] = []
-    @State private var plan: NightPlan?
-    @State private var tonight: Tonight?
-    @State private var computing = false
-    @State private var time = Date()
-    @State private var selected: String?
+    // The plan itself lives on the app model (`PlanModel`), so the agent server sees and edits the same plan.
+    var planner: PlanModel { model.planner }
+    var bp: Bindable<PlanModel> { Bindable(model.planner) }
+    var targets: [PlanTarget] { planner.targets }
+    var autoFill: Bool { planner.autoFill }
+    var skipped: Set<String> { planner.skipped }
+    var picks: [AutoPlanner.Pick] { planner.picks }
+    var plan: NightPlan? { planner.plan }
+    var tonight: Tonight? { planner.tonight }
+    var computing: Bool { planner.computing }
+    var time: Date { get { planner.time } nonmutating set { planner.time = newValue } }
+    var selected: String? { get { planner.selected } nonmutating set { planner.selected = newValue } }
     @State private var hover: AltAz?
     @State private var paint: AllSkyChart.Paint = .off
     @State private var tab: Tab = .discover
@@ -29,8 +29,8 @@ struct SkyPlanView: View {
     enum Tab: Hashable { case discover, plan }
 
     /// What the chart, schedule and runner work from.
-    var activeTargets: [PlanTarget] { autoFill ? picks.map(\.target) : targets }
-    var site: Site? { model.live.status?.site ?? model.live.horizon?.site }
+    var activeTargets: [PlanTarget] { planner.activeTargets }
+    var site: Site? { planner.site }
 
     var body: some View {
         let live = model.live
@@ -39,15 +39,18 @@ struct SkyPlanView: View {
             VStack(alignment: .leading, spacing: 18) {
                 header
                 if let site, let p = plan {
-                    NightBar(start: p.start, end: p.end, site: site, blocks: p.blocks, colorFor: color(of:), time: $time, selected: $selected)
+                    NightBar(start: p.start, end: p.end, site: site, blocks: p.blocks, colorFor: color(of:), time: bp.time, selected: bp.selected)
                         .padding(.horizontal, 16).padding(.vertical, 12)
                         .background(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous).fill(Theme.card))
                         .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous).stroke(Theme.stroke))
                 }
                 if site == nil {
-                    EmptyState(icon: "location.slash", title: "Where's the scope?",
-                               message: "Plan mode needs your location. Connect to the Seestar once on Live control, or map your sky below.")
-                        .frame(height: 260).card()
+                    VStack(spacing: 0) {
+                        EmptyState(icon: "location.slash", title: "Where's the scope?",
+                                   message: "Plan mode needs your location. Connect to the Seestar once on Live control (it knows where it is), or type your location in Settings.")
+                        SettingsLink { Text("Set location in Settings…") }.padding(.bottom, 28)
+                    }
+                    .frame(height: 300).card()
                 } else {
                     HStack(alignment: .top, spacing: 18) {
                         chartCard
@@ -56,7 +59,10 @@ struct SkyPlanView: View {
                     .frame(height: 680)
                 }
                 if let p = model.runner.isActive ? model.runner.plan : plan, !p.blocks.isEmpty {
-                    TimelineCard(plan: p, targets: activeTargets, colorFor: color(of:), time: $time, selected: $selected)
+                    ScheduleCard(plan: p, targets: activeTargets, colorFor: color(of:), time: bp.time, selected: bp.selected,
+                                 editable: !model.runner.isActive,
+                                 onSlot: { n, a, b, keep in planner.changeSlot(n, from: a, to: b, keepPlanned: keep) },
+                                 onClear: planner.clearSlots)
                 }
                 RunPlanCard(plan: plan, targets: activeTargets)
                 yourSky.id("yourSky")
@@ -69,47 +75,16 @@ struct SkyPlanView: View {
             }
         }
         }
-        .task(id: PlanKey(targets: targets, mapStamp: live.horizon?.cells.hashValue ?? 0, site: site, avoidMoon: avoidMoon,
-                          auto: autoFill, variety: variety, skipped: skipped)) { await replan() }
+        .task(id: PlanKey(mapStamp: live.horizon?.cells.hashValue ?? 0, site: site)) { await planner.refreshIfNeeded() }
         .task(id: live.horizon?.cells.hashValue ?? 0) { await mapStats() }
-        .onChange(of: targets) { PlanStore.save(targets) }
-        .onChange(of: autoFill) { UserDefaults.standard.set(autoFill, forKey: "planAuto") }
-        .onChange(of: variety) { UserDefaults.standard.set(variety.rawValue, forKey: "planVariety") }
-        .onChange(of: avoidMoon) { UserDefaults.standard.set(avoidMoon, forKey: "planAvoidMoon") }
-        .onChange(of: skipped) { UserDefaults.standard.set(Array(skipped), forKey: "planSkipped") }
         .onAppear {
             if live.horizon == nil { skyOpen = true }
             if UserDefaults.standard.string(forKey: "planTab") == "plan" { tab = .plan }      // testing hook
         }
     }
 
-    struct PlanKey: Equatable {
-        var targets: [PlanTarget]; var mapStamp: Int; var site: Site?; var avoidMoon: Bool
-        var auto: Bool; var variety: AutoPlanner.Variety; var skipped: Set<String>
-    }
-
-    func replan() async {
-        guard let site else { plan = nil; tonight = nil; return }
-        computing = true
-        let t = targets, map = model.live.horizon, auto = autoFill, v = variety, skip = skipped, now = Date()
-        var o = NightPlanner.Options(); o.avoidMoon = avoidMoon
-        let (night, p, pk) = await Task.detached(priority: .userInitiated) { () -> (Tonight, NightPlan, [AutoPlanner.Pick]) in
-            let night = Tonight.compute(site: site, horizon: map, now: now, options: o)
-            if auto {
-                var pool = night
-                pool.objects.removeAll { skip.contains($0.name) }
-                let r = AutoPlanner.plan(site: site, horizon: map, now: now, options: o, variety: v, pinned: t, tonight: pool)
-                return (night, r.plan, r.picks)
-            }
-            return (night, NightPlanner.plan(targets: t, site: site, horizon: map, now: now, options: o), [])
-        }.value
-        tonight = night; plan = p; picks = pk; computing = false
-        if time < p.start || time > p.end { time = Date() >= p.start && Date() <= p.end ? Date() : p.start }
-        // Testing hooks: `-planSelect "M 42" -planHour 1.5` (hours after the plan starts)
-        if let sel = UserDefaults.standard.string(forKey: "planSelect"), selected == nil { selected = sel }
-        let hr = UserDefaults.standard.double(forKey: "planHour")
-        if hr > 0 { time = p.start.addingTimeInterval(hr * 3600) }
-    }
+    /// The sky map and location: when either changes, replan.
+    struct PlanKey: Equatable { var mapStamp: Int; var site: Site? }
 
     /// The horizon line per azimuth (for the altitude chart) and how much of the useful sky is open.
     func mapStats() async {
@@ -134,10 +109,7 @@ struct SkyPlanView: View {
         return Theme.accent
     }
 
-    /// A catalogue object counts as planned when a plan target covers the same field.
-    func plannedTarget(for o: TonightObject) -> PlanTarget? {
-        activeTargets.first { $0.name == o.name || $0.coord.separation(o.coord) < 0.6 }
-    }
+    func plannedTarget(for o: TonightObject) -> PlanTarget? { planner.plannedTarget(for: o) }
 
     func inspected(_ name: String) -> InspectedObject? {
         let planT = activeTargets.first { $0.name == name }
@@ -320,12 +292,14 @@ struct SkyPlanView: View {
     var rightColumn: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let sel = selected, let item = inspected(sel), let site {
-                ObjectInspector(item: item, plan: plan, tonight: tonight, site: site, time: $time, profile: profile,
+                ObjectInspector(item: item, plan: plan, tonight: tonight, site: site, time: bp.time, profile: profile,
                                 onClose: { selected = nil },
                                 onAdd: { add(item) },
                                 onRemove: { remove(item.name) },
                                 onSkip: autoFill && item.suggestion != nil && item.pick == nil ? { skip(item.name); selected = nil } : nil,
-                                onFraming: { setFraming(item, $0) })
+                                onFraming: { setFraming(item, $0) },
+                                onSlot: { a, b, keep in planner.changeSlot(item.name, from: a, to: b, keepPlanned: keep) },
+                                onClearSlots: { planner.clearSlots(item.name) })
                     .id(item.name)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
@@ -335,18 +309,18 @@ struct SkyPlanView: View {
                 }
                 .pickerStyle(.segmented).labelsHidden()
                 if tab == .discover {
-                    DiscoverPanel(tonight: tonight, time: time, selected: $selected, group: $group,
+                    DiscoverPanel(tonight: tonight, time: time, selected: bp.selected, group: $group,
                                   isPlanned: { plannedTarget(for: $0) != nil },
                                   colorFor: { o in plannedTarget(for: o).map { color(of: $0.name) } },
-                                  onAdd: { o in targets.append(PlanTarget(name: o.name, coord: o.coord, wantedMinutes: 120, filter: o.filter)) },
+                                  onAdd: { o in planner.add(name: o.name, coord: o.coord, filter: o.filter) },
                                   onAddName: addName)
                 } else {
-                    PlanPanel(entries: entries, plan: plan, autoFill: $autoFill, variety: $variety, avoidMoon: $avoidMoon,
-                              selected: $selected, skippedCount: skipped.count,
-                              onRemove: remove, onKeep: keep, onSkip: skip,
-                              onWant: { n, m in if let k = targets.firstIndex(where: { $0.name == n }) { targets[k].wantedMinutes = m } },
-                              onResetSkipped: { skipped = [] },
-                              onKeepAll: { for p in picks where !targets.contains(where: { $0.name == p.target.name }) { targets.append(p.target) } })
+                    PlanPanel(entries: entries, plan: plan, autoFill: bp.autoFill, variety: bp.variety, avoidMoon: bp.avoidMoon,
+                              selected: bp.selected, skippedCount: skipped.count,
+                              onRemove: remove, onKeep: planner.keep, onSkip: planner.skip,
+                              onWant: { n, m in planner.setWanted(n, minutes: m) },
+                              onResetSkipped: { planner.skipped = [] },
+                              onKeepAll: planner.keepAll)
                 }
             }
         }
@@ -376,42 +350,22 @@ struct SkyPlanView: View {
     // MARK: Editing the plan
 
     func add(_ item: InspectedObject) {
-        guard !targets.contains(where: { $0.name == item.name }) else { return }
-        if let s = item.suggestion { targets.append(s.target); return }
-        targets.append(PlanTarget(name: item.name, coord: item.coord, wantedMinutes: 120,
-                                  filter: item.info?.filter ?? Catalogs.shared.resolve(item.name).map(AutoPlanner.preferredFilter(for:))))
+        if let s = item.suggestion { planner.keep(s.target.name); return }
+        planner.add(name: item.name, coord: item.coord,
+                    filter: item.info?.filter ?? Catalogs.shared.resolve(item.name).map(AutoPlanner.preferredFilter(for:)))
     }
 
-    func remove(_ name: String) {
-        targets.removeAll { $0.name == name }
-        if autoFill, picks.contains(where: { $0.target.name == name }) { skipped.insert(name) }
-        if selected == name { selected = nil }
-    }
+    func remove(_ name: String) { planner.remove(name) }
+    func skip(_ name: String) { planner.skip(name) }
 
-    func keep(_ name: String) {
-        if let p = picks.first(where: { $0.target.name == name }), !targets.contains(where: { $0.name == name }) { targets.append(p.target) }
-    }
-
-    func skip(_ name: String) { skipped.insert(name); targets.removeAll { $0.name == name } }
-
-    /// Framing lives on your pick; framing something not yet picked picks it.
     func setFraming(_ item: InspectedObject, _ f: Framing?) {
-        if let k = targets.firstIndex(where: { $0.name == item.name }) { targets[k].framing = f; return }
-        guard let f else { return }
-        var t = item.suggestion?.target ?? PlanTarget(name: item.name, coord: item.coord, wantedMinutes: 120, filter: item.info?.filter)
-        t.framing = f
-        targets.append(t)
+        planner.setFraming(name: item.name, coord: item.coord, filter: item.info?.filter, f)
     }
 
     func addName(_ name: String) {
-        let q = name.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty, !targets.contains(where: { $0.name.caseInsensitiveCompare(q) == .orderedSame }) else { return }
-        if let t = model.targets.first(where: { $0.name.caseInsensitiveCompare(q) == .orderedSame }), let ra = t.ra, let dec = t.dec {
-            targets.append(PlanTarget(name: t.name, coord: SkyCoord(ra: ra, dec: dec)))
-        } else if let o = Catalogs.shared.resolve(q) {
-            targets.append(PlanTarget(name: o.displayName, coord: o.coord, filter: AutoPlanner.preferredFilter(for: o)))
-        } else {
-            model.errorMessage = "Couldn't find “\(q)” in the catalogue or your library."
+        guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        if planner.addName(name, library: model.targets) == nil {
+            model.errorMessage = "Couldn't find “\(name)” in the catalogue or your library."
             return
         }
         tab = .plan
@@ -473,10 +427,19 @@ struct SkyPlanView: View {
             if live.surveying {
                 Button("Stop survey", role: .destructive) { live.stopSurvey() }
             } else {
+                if let why = live.surveyEnded {
+                    Text(why).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
-                    Button { live.startSurvey() } label: { Label(live.horizon == nil ? "Map my sky" : "Re-map my sky", systemImage: "camera.metering.matrix") }
-                        .buttonStyle(.borderedProminent)
+                    if let dir = live.unfinishedSurvey {
+                        Button { live.startSurvey(resume: true) } label: { Label("Continue survey", systemImage: "play.fill") }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!live.isConnected || live.busy != nil)
+                            .help("Shoots only the pointings \(dir.lastPathComponent) is missing, keeping the frames it has. Only if the scope hasn't been moved since.")
+                    }
+                    let remap = Button { live.startSurvey() } label: { Label(live.horizon == nil ? "Map my sky" : "Re-map my sky", systemImage: "camera.metering.matrix") }
                         .disabled(!live.isConnected || live.busy != nil)
+                    if live.unfinishedSurvey == nil { remap.buttonStyle(.borderedProminent) } else { remap.buttonStyle(.bordered) }
                     if live.modelInstalled, live.lastSurveyFrames != nil {
                         Button("Rebuild from last sweep") { live.rebuildFromLastSurvey() }
                             .help("Re-stitch and re-recognise the last sweep's saved frames. Doesn't move the arm.")
@@ -525,7 +488,7 @@ struct SkyPlanView: View {
     }
 }
 
-private struct LegendDot: View {
+struct LegendDot: View {
     let color: Color, text: String
     var body: some View { HStack(spacing: 5) { Circle().fill(color).frame(width: 9, height: 9); Text(text).foregroundStyle(Theme.muted) } }
 }
@@ -536,98 +499,6 @@ enum PlanStore {
         return (try? JSONDecoder().decode([PlanTarget].self, from: d)) ?? []
     }
     static func save(_ t: [PlanTarget]) { UserDefaults.standard.set(try? JSONEncoder().encode(t), forKey: "planTargets") }
-}
-
-// MARK: Timeline
-
-private struct TimelineCard: View {
-    let plan: NightPlan
-    let targets: [PlanTarget]
-    let colorFor: (String) -> Color
-    @Binding var time: Date
-    @Binding var selected: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Schedule").font(.headline)
-                Spacer()
-                Text("Imaging \(Fmt.time(plan.start)) – \(Fmt.time(plan.end)) · arm closes at dawn (\(Fmt.time(plan.end)))")
-                    .font(.caption).foregroundStyle(Theme.muted)
-            }
-            GeometryReader { geo in
-                let labelW: CGFloat = 130, w = geo.size.width - labelW
-                let total = plan.end.timeIntervalSince(plan.start)
-                let x: (Date) -> CGFloat = { labelW + w * CGFloat($0.timeIntervalSince(plan.start) / total) }
-                ZStack(alignment: .topLeading) {
-                    // hour ticks
-                    ForEach(hourTicks, id: \.self) { h in
-                        Rectangle().fill(Color.white.opacity(0.06)).frame(width: 1, height: CGFloat(targets.count) * 30 + 6).offset(x: x(h))
-                        Text(Fmt.time(h)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.faint)
-                            .offset(x: x(h) - 14, y: CGFloat(targets.count) * 30 + 8)
-                    }
-                    // Click or drag anywhere in the bars to move the time cursor.
-                    Color.clear.contentShape(Rectangle())
-                        .frame(width: w, height: CGFloat(targets.count) * 30)
-                        .offset(x: labelW)
-                        .gesture(DragGesture(minimumDistance: 0).onChanged { g in
-                            let f = min(1, max(0, g.location.x / w))
-                            time = plan.start.addingTimeInterval(total * f)
-                            let row = Int(g.location.y / 30)
-                            if g.translation == .zero, targets.indices.contains(row) { selected = targets[row].name }
-                        })
-                    ForEach(Array(targets.enumerated()), id: \.element.id) { k, t in
-                        let y = CGFloat(k) * 30
-                        if selected == t.name {
-                            RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.07))
-                                .frame(width: labelW + w, height: 26).offset(y: y - 2).allowsHitTesting(false)
-                        }
-                        HStack(spacing: 6) {
-                            Circle().fill(colorFor(t.name)).frame(width: 7, height: 7)
-                            Text(t.name).font(.callout.weight(selected == t.name ? .bold : .regular)).lineLimit(1)
-                        }
-                            .frame(width: labelW - 10, alignment: .leading).offset(y: y + 4)
-                            .onTapGesture { selected = selected == t.name ? nil : t.name }
-                        // visibility: green where clear, red where above the horizon but blocked
-                        if let vis = plan.visibility[t.name] {
-                            ForEach(Array(vis.enumerated()), id: \.offset) { i, v in
-                                let t0 = plan.start.addingTimeInterval(Double(i) * plan.step)
-                                let up = Astro.altAz(t.coord, site: plan.site, date: t0.addingTimeInterval(plan.step / 2)).alt > 15
-                                if up {
-                                    Rectangle().fill(v >= plan.minClear ? Theme.good.opacity(0.16) : Theme.bad.opacity(0.22))
-                                        .frame(width: max(1, w * CGFloat(plan.step / total)), height: 22)
-                                        .offset(x: x(t0), y: y).allowsHitTesting(false)
-                                }
-                            }
-                        }
-                        ForEach(plan.blocks.filter { $0.target == t.name }) { b in
-                            RoundedRectangle(cornerRadius: 4).fill(colorFor(t.name))
-                                .frame(width: max(2, x(b.end) - x(b.start)), height: 12)
-                                .offset(x: x(b.start), y: y + 5).allowsHitTesting(false)
-                        }
-                    }
-                    // Time cursor, shared with the sky chart's slider.
-                    Rectangle().fill(Color.white.opacity(0.85)).frame(width: 2, height: CGFloat(targets.count) * 30)
-                        .offset(x: x(time) - 1).allowsHitTesting(false)
-                }
-            }
-            .frame(height: CGFloat(targets.count) * 30 + 28)
-            HStack(spacing: 14) {
-                LegendDot(color: PlanStyle.color(0), text: "Scheduled")
-                LegendDot(color: Theme.good.opacity(0.5), text: "In clear sky")
-                LegendDot(color: Theme.bad.opacity(0.6), text: "Up, but blocked")
-            }.font(.caption)
-        }
-        .card()
-    }
-
-    var hourTicks: [Date] {
-        let cal = Calendar.current
-        guard var h = cal.nextDate(after: plan.start, matching: DateComponents(minute: 0), matchingPolicy: .nextTime) else { return [] }
-        var out = [Date]()
-        while h < plan.end { out.append(h); h = h.addingTimeInterval(3600) }
-        return out
-    }
 }
 
 /// Start / watch / stop an unattended run of the plan.

@@ -19,6 +19,8 @@ final class AppModel {
     var jobs: [StackJob] = []
     let live = LiveModel()
     var runner: PlanRunner!
+    let planner: PlanModel
+    var agentServer: AgentServer?
     var showImportSheet = false
     var errorMessage: String? = nil
     var revision = 0          // bump to refresh views that read the library directly
@@ -29,6 +31,7 @@ final class AppModel {
         let root = UserDefaults.standard.string(forKey: "libraryRoot").map { URL(fileURLWithPath: $0) } ?? Library.defaultRoot
         do { library = try Library(root: root) }
         catch { library = try! Library(root: Library.defaultRoot) }
+        planner = PlanModel(live: live)
         refresh()
         live.horizonURL = library.root.appendingPathComponent("horizon.json")
         runner = PlanRunner(live: live, library: { [unowned self] in self.library }, onFrame: { [weak self] in self?.refresh() })
@@ -46,6 +49,8 @@ final class AppModel {
             default: if sc.hasPrefix("target:") { selection = .target(String(sc.dropFirst(7))) }
             }
         }
+        agentServer = AgentServer(model: self)
+        if UserDefaults.standard.object(forKey: "agentEnabled") as? Bool ?? true { agentServer?.start() }
         if UserDefaults.standard.bool(forKey: "liveConnect") { live.connect() }   // testing hook
         if let only = UserDefaults.standard.string(forKey: "testPlan") {          // testing hook: `-testPlan "M 31"`
             Task { @MainActor in

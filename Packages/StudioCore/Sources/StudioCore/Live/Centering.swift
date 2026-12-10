@@ -13,7 +13,10 @@ public enum Centering {
     /// Where is this telephoto frame actually pointing? Searches widely: the scope can be ~10° off.
     public static func solve(_ e: RigExposure, searchRadius: Double = 15) throws -> SkyCoord {
         let rgb = GPU.shared.debayer(e.cfa, pattern: e.header.bayerPattern ?? SeestarRig.bayerPattern)
-        return try PlateSolver.solve(rgb, hint: e.header, searchRadius: searchRadius).center
+        let s = try PlateSolver.solve(rgb, hint: e.header, searchRadius: searchRadius)
+        // Every solve measures the camera's real field; framing and planning use it.
+        CameraField.record(CameraField(width: rgb.width, height: rgb.height, arcsecPerPixel: s.pixelScale))
+        return s.center
     }
 
     /// Take short frames, solve, sync and re-slew until the target is within `tolerance` degrees.

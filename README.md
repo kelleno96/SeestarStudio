@@ -13,7 +13,10 @@ night planning and unattended runs — but nothing in the file-based workflow ta
 ./build.sh            # builds a Release app into ~/Applications/Seestar Studio.app and opens it
 ```
 
-Requirements: Xcode 16+ (tested on Xcode 27 beta), `xcodegen` (`brew install xcodegen`).
+Requirements: macOS 15+, Xcode 16+, `xcodegen` (`brew install xcodegen`).
+
+**New here? Start with [SETUP.md](SETUP.md)**: building, setting up the Seestar, mapping your sky and a
+first planned night. [TUTORIAL.md](TUTORIAL.md) is the full walk-through of every page.
 
 ## Using it
 
@@ -69,16 +72,27 @@ This is the one part of the app that moves the hardware; every motion command is
   project: the app downloads them once from Hugging Face (≈110 MB) and they're under NVIDIA's
   non-commercial license (see License below). Without them it falls back to a brightness classifier
   that's fine at twilight but weak at night.
-- **Night plan** — schedules tonight's targets into blocks that only image them while they're above
-  15° *and* in surveyed clear sky, greedy "use each window before you lose it" scheduling, with
-  slew + centring time accounted for and an optional "keep clear of the Moon" gate.
-  Play the night on the all-sky chart to see it unfold.
+- **Plan mode** — *Tonight* scores the whole catalogue against your sky map and lists what's worth
+  imaging and exactly when each object is clear of your trees and roofs (above 25°, every 5 minutes).
+  - A night bar scrubs the whole page through the night.
+  - The all-sky chart shows the real sky turning behind your obstructions.
+  - Each object's details include an altitude-vs-obstruction chart.
+  - **Framing** is drawn on a real sky picture at the angle the frame will actually lie, alt-az or wedge.
+    The frame size is measured from your camera's own plate solves. Turn the frame, or grow it into a mosaic
+    of up to 2 × 2 panels.
+  - **Scheduling:** "Fill the night" adds good targets around your picks. You can also drag set times onto
+    the schedule, for example to do one thing after another, or come back to a target later. The planner
+    works around them.
 - **Unattended run** — starts the plan and runs it: auto-centring by plate solve (the Seestar's
   pointing can be degrees off), per-target live quick-look stacks, filter switching (IR-cut / LP / LP→IR),
   master darks taken automatically when the sensor leaves the temperature range of your dark library,
   drift re-centring, and an arm-fold at the end that retries (and reconnects) until the scope confirms
   it's closed. A 5-minute test run exercises the whole chain.
 - **Frames land in the library** exactly like an import, so tonight's run stacks with everything else.
+- **Agents (MCP)** — the app serves the [Model Context Protocol](https://modelcontextprotocol.io) on
+  `http://127.0.0.1:47860/mcp`, so an AI agent can talk through your night with you: what's good tonight,
+  when it's clear, your history, editing the plan (changes show up live in the app). Scope control is off
+  unless you allow it in Settings, and each go-to/start/stop is confirmed in the app. See [SETUP.md](SETUP.md#8-optional-talk-to-it-from-an-ai-agent).
 
 CLI equivalents: `studio-cli live status|expose|darks` talks to a connected scope; `studio-cli livestack`
 builds a quick-look stack from saved frames.

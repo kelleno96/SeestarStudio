@@ -47,7 +47,7 @@ struct SkySurveyView: View {
             push()
             // Start looking straight up (what's overhead now), or at a target given by the testing hook.
             if let q = UserDefaults.standard.string(forKey: "surveyFind") { search = q; find(); return }
-            if let site = model.live.status?.site ?? model.live.horizon?.site {
+            if let site = model.live.site {
                 web.goTo(Astro.lst(Date(), longitude: site.longitude), site.latitude, fov: 90)
             }
         }
@@ -106,7 +106,7 @@ struct SkySurveyView: View {
         planNames = Set(PlanStore.load().map { $0.name })
         objects = SurveyObject.all(imaged: imaged, planned: planned)
         push()
-        guard let site = model.live.status?.site ?? model.live.horizon?.site else { return }
+        guard let site = model.live.site else { return }
         let map = model.live.horizon, objs = objects
         clearMinutes = await Task.detached(priority: .userInitiated) { SurveyObject.clearTonight(objs, site: site, horizon: map) }.value
         push()
@@ -296,7 +296,7 @@ private struct SurveyInfoPanel: View {
             .padding(16)
         }
         .task(id: object.id) {
-            guard let site = model.live.status?.site ?? model.live.horizon?.site else { plan = nil; return }
+            guard let site = model.live.site else { plan = nil; return }
             let t = PlanTarget(name: object.planName, coord: SkyCoord(ra: object.ra, dec: object.dec), wantedMinutes: 0)
             let map = model.live.horizon
             plan = await Task.detached { NightPlanner.plan(targets: [t], site: site, horizon: map) }.value

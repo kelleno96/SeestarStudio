@@ -9,7 +9,7 @@ struct FramingEditor: View {
     let objectSize: Double?           // arcminutes
     /// The way one frame lies on the sky at the moment shown (position angle, degrees).
     let frameAngle: Double
-    let equatorial: Bool
+    @Binding var equatorial: Bool
     let when: Date
     @Binding var framing: Framing?
 
@@ -17,10 +17,13 @@ struct FramingEditor: View {
     var f: Framing { framing ?? Framing(angle: frameAngle) }
     var panels: [(east: Double, north: Double)] { f.layout(frameAngle: frameAngle) }
 
-    /// Field of the picture: two steps, so it isn't re-fetched on every tweak.
+    /// Field of the picture, in degrees.
     var fov: Double {
         let need = max(f.extentRadius * 2 * 1.15, (objectSize ?? 0) / 60 * 1.3)
-        return need <= 1.75 ? 1.8 : min(4, max(3.2, need))
+        // A few fixed steps, so the picture isn't re-fetched on every tweak; big enough for a 2 × 2 mosaic
+        // on the wider-field Seestars (about 2.5° × 4.5°).
+        for step in [1.8, 3.2, 4.5, 6.0] where need <= step * 0.97 { return step }
+        return 7
     }
 
     var body: some View {
@@ -100,6 +103,16 @@ struct FramingEditor: View {
                 Label("Turned \(Int(f.misalignment(frameAngle: frameAngle).rounded()))° from the camera, so the frames don't fill the corners. Match scope tiles it exactly.",
                       systemImage: "exclamationmark.triangle")
                     .font(.caption2).foregroundStyle(Theme.warm).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                PlanLabel("Mount")
+                Picker("Mount", selection: $equatorial) {
+                    Text("Alt-az").tag(false)
+                    Text("Wedge (EQ)").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .help("How the scope is set up. On alt-az the frame turns with the sky through the night; on the wedge it stays lined up with north. Connecting to the scope sets this from what it reports.")
+                Spacer(minLength: 0)
             }
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: equatorial ? "globe.americas" : "arrow.triangle.2.circlepath").font(.caption2).foregroundStyle(Theme.faint)

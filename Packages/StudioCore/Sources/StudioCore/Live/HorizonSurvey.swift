@@ -387,6 +387,8 @@ public enum HorizonSurvey {
         public var index: Int, total: Int
         public var message: String
         public var map: HorizonMap?
+        /// The stitch so far, after each new frame, so the photo fills in under the preview mask.
+        public var panorama: SkyPanorama? = nil
     }
 
     /// Starting exposure (gain-80 seconds) from the Sun's altitude, so metering usually takes one probe:
@@ -417,6 +419,26 @@ public enum HorizonSurvey {
     }
 
     /// The sensor pedestal at a gain (≈0.0625 of full scale): a millisecond frame, median level.
+    /// A sweep folder's frames by pointing index (`horizon_KK.fits`).
+    public static func savedFrames(in folder: URL) -> [(Int, URL)] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return files.compactMap { u -> (Int, URL)? in
+            let n = u.deletingPathExtension().lastPathComponent
+            guard u.pathExtension.lowercased() == "fits", n.hasPrefix("horizon_"), let k = Int(n.dropFirst("horizon_".count)) else { return nil }
+            return (k, u)
+        }.sorted { $0.0 < $1.0 }
+    }
+
+    /// A saved sweep frame back as a `Frame` (plus its raw Bayer data, for the panorama).
+    static func loadFrame(_ url: URL) throws -> (Frame, Image)? {
+        let (cfa, h) = try FITS.read(url)
+        guard let alt = h.double("MNT-ALT"), let az = h.double("MNT-AZ"), let exp = h.exposure else { return nil }
+        let time = h.dateObs ?? ((try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date())
+        let f = Frame(cfa: cfa, pointing: AltAz(alt: alt, az: az), exposure: exp, time: time, gain: Int(h.double("GAIN") ?? 80),
+                      bias: Float(h.double("BIASLVL") ?? 0.0625), roll: h.double("MNT-ROLL") ?? 0)
+        return (f, cfa)
+    }
+
     static func measureBias(_ rig: SeestarRig, gain: Int) async throws -> Float {
         let e = try await rig.expose(.wide, seconds: 0.001, gain: gain)
         let d = e.cfa.data
@@ -442,7 +464,10 @@ public enum HorizonSurvey {
         public var segmented: Bool
     }
 
-    public static func run(rig: SeestarRig, previous: HorizonMap?, saveFramesTo folder: URL? = nil, segmenter: SkySegmenter? = nil,
+    /// With `resume`, the frames already in `folder` (an unfinished sweep's) are loaded and only the missing
+    /// pointings are shot, into the same folder. That assumes the scope hasn't been moved since.
+    public static func run(rig: SeestarRig, previous: HorizonMap?, saveFramesTo folder: URL? = nil, resume: Bool = false,
+                           segmenter: SkySegmenter? = nil,
                            progress: @escaping @Sendable (Progress) -> Void) async throws -> Result {
         let st = await rig.status()
         guard let site = st.site else { throw AlpacaError.badResponse("telescope did not report its site") }
@@ -459,13 +484,46 @@ public enum HorizonSurvey {
         if let folder { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
         func goTo(_ p: AltAz) async throws { try await rig.slew(to: Astro.equatorial(p, site: site, date: Date())) }
 
+        // Resuming: take back the frames already shot. A clipped one is left out, so its pointing is shot again.
+        var pano = SkyPanorama()
+        var done = Set<Int>()
+        if resume, let folder {
+            progress(Progress(index: 0, total: points.count, message: "Loading the frames already taken", map: nil))
+            for (k, url) in savedFrames(in: folder) where points.indices.contains(k) {
+                try Task.checkCancellation()
+                guard let (f, cfa) = try? loadFrame(url) else { continue }
+                if f.saturated { continue }
+                frames.append(f); done.insert(k)
+                biases[f.gain] = biases[f.gain] ?? f.bias
+                pano.add(cfa: cfa, pointing: f.pointing, roll: f.roll, effectiveExposure: f.effectiveExposure, bias: f.bias)
+            }
+            if done.count == points.count {
+                progress(Progress(index: points.count, total: points.count, message: "Every pointing is already shot", map: nil, panorama: pano))
+            } else {
+                progress(Progress(index: done.count, total: points.count, message: "Resuming: \(done.count) of \(points.count) frames already taken", map: nil, panorama: pano))
+            }
+        }
+
         // Pre-flight at the first (high, open-sky) pointing: refuses daylight, which would classify every frame
         // as open sky and poison the map, and finds the starting exposure — four decades apart between dusk and night.
-        progress(Progress(index: 0, total: points.count, message: "Metering the sky", map: nil))
-        try await rig.waitWhileSlewing(startDelay: 0)   // the driver refuses a GoTo while anything is still moving
-        try await goTo(points[0])
-        try await rig.waitWhileSlewing()
-        let metered = try await preflight(rig, guess: exposureGuess(sunAltitude: Astro.sunAltitude(site: site, date: Date())), bias: bias)
+        // A resume within a few minutes of its last frame skips it: the sky hasn't changed and the frames meter.
+        let lastTaken = frames.map(\.time).max()
+        let resumedAt = Date()
+        var metered = frames.last?.effectiveExposure ?? 1
+        var driftScale = 1.0   // how much longer the old frames' exposures should be now (the sky darkens)
+        if done.count < points.count {
+            try await rig.waitWhileSlewing(startDelay: 0)   // the driver refuses a GoTo while anything is still moving
+            if lastTaken.map({ resumedAt.timeIntervalSince($0) > 180 }) ?? true {
+                progress(Progress(index: done.count, total: points.count, message: "Metering the sky", map: nil))
+                try await goTo(points[0])
+                try await rig.waitWhileSlewing()
+                metered = try await preflight(rig, guess: exposureGuess(sunAltitude: Astro.sunAltitude(site: site, date: Date())), bias: bias)
+                // Compare with what an old frame up there measured, so the old frames still meter their neighbours.
+                if let old = frames.filter({ $0.pointing.alt > 60 && $0.radiance != nil }).max(by: { $0.time < $1.time }), let r = old.radiance {
+                    driftScale = metered / (Double(targetLevel) / r)
+                }
+            }
+        }
 
         /// Exposure for a pointing: aim the sky there at `targetLevel`, using the radiance of the nearest frame
         /// that showed real sky — among the last three minutes' frames, since twilight darkens fast.
@@ -477,13 +535,20 @@ public enum HorizonSurvey {
                 return acos(max(-1, min(1, sin(a) * sin(b) + cos(a) * cos(b) * cos(dz))))
             }
             guard let near = (recent.isEmpty ? sky : recent).min(by: { dist($0) < dist($1) }), let r = near.radiance, r > 0 else { return metered }
-            return min(maxEffective, max(minEffective, Double(targetLevel) / r))
+            let drift = near.time < resumedAt ? driftScale : 1
+            return min(maxEffective, max(minEffective, Double(targetLevel) / r * drift))
         }
 
         var acc = Accumulator(site: site)
         acc.keepManualEdits(from: previous)
-        var pano = SkyPanorama()
-        var queue: [(k: Int, p: AltAz, forced: Double?)] = points.enumerated().map { ($0.offset, $0.element, nil) }
+        for f in frames { acc.add(f, mask: skyMask(f, floor: skyFloor(for: f, among: frames), nightSky: nightSky(frames))) }
+        if !frames.isEmpty { progress(Progress(index: done.count, total: points.count, message: "Mapped \(frames.count) of \(points.count)", map: acc.map)) }
+        var queue: [(k: Int, p: AltAz, forced: Double?)] = points.enumerated().filter { !done.contains($0.offset) }.map { ($0.offset, $0.element, nil) }
+        // Fresh sweeps start where pre-flight left the arm (the first pointing); a resume goes to its first gap.
+        if !done.isEmpty, let first = queue.first {
+            try await goTo(first.p)
+            try await rig.waitWhileSlewing()
+        }
         var retried = Set<Int>()
         var i = 0, slewStarted = Date.distantPast
         while i < queue.count {
@@ -502,14 +567,21 @@ public enum HorizonSurvey {
                 try await goTo(n); slewStarted = Date()
             }
             let e: RigExposure
-            do { e = try await rig.download(pending) } catch AlpacaError.staleImage {
-                // The driver never produced this frame. The arm has moved on; come back for it at the end.
+            do { e = try await rig.download(pending) } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                // The driver never produced this frame, or the 16 MB download died (a Wi-Fi hiccup). The arm has
+                // moved on; come back for it once at the end. If the link is really gone, the next command fails
+                // the sweep, and "Continue survey" picks it up from the saved frames.
+                let why = (error as? AlpacaError).map { if case .staleImage = $0 { return "camera returned a stale image" }; return "download failed" }
+                    ?? "download failed (\(error.localizedDescription))"
                 i += 1
                 if retried.insert(k).inserted {
                     queue.append((k, p, effective))
                     if i == queue.count - 1 { try await goTo(p); slewStarted = Date() }
+                    progress(Progress(index: k + 1, total: points.count, message: "Point \(k + 1): \(why) — will retry", map: nil))
+                } else {
+                    progress(Progress(index: k + 1, total: points.count, message: "Point \(k + 1): \(why) again — skipped", map: nil))
                 }
-                progress(Progress(index: k + 1, total: points.count, message: String(format: "Point %d: camera returned a stale image — will retry", k + 1), map: nil))
                 continue
             }
             let s = pending.status   // where the mount was during the exposure, not where we asked it to go
@@ -541,7 +613,7 @@ public enum HorizonSurvey {
             pano.add(cfa: e.cfa, pointing: at, roll: roll, effectiveExposure: f.effectiveExposure, bias: bz)
             // Preview: classify just the new frame against what's known so far (the final map redoes all of them).
             acc.add(f, mask: skyMask(f, floor: skyFloor(for: f, among: frames), nightSky: nightSky(frames)))
-            progress(Progress(index: k + 1, total: points.count, message: "Mapped \(frames.count) of \(points.count)", map: acc.map))
+            progress(Progress(index: k + 1, total: points.count, message: "Mapped \(frames.count) of \(points.count)", map: acc.map, panorama: pano))
         }
         if let segmenter {
             progress(Progress(index: points.count, total: points.count, message: "Recognising sky in the panorama", map: nil))

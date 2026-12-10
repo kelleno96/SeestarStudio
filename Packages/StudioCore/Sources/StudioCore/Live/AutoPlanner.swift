@@ -34,9 +34,6 @@ public enum AutoPlanner {
 
     // MARK: Looks
 
-    /// Telephoto field: 0.73° × 1.29° — 44′ × 77′.
-    static let fieldShort = 44.0, fieldLong = 77.0
-
     /// Crowd favourites the catalogue doesn't name (or sizes wrongly), and a nudge for them.
     static let showpieces: [String: (name: String, size: Double?)] = [
         "IC 1805": ("Heart Nebula", 150), "IC 1848": ("Soul Nebula", 150), "NGC 281": ("Pacman Nebula", 35),
@@ -84,17 +81,18 @@ public enum AutoPlanner {
         case "OCl": q = 0.3; broadband = true
         default: q = 0.15; broadband = true
         }
-        // Size against the 44′ × 77′ field: too small is a smudge, a frame-filler is ideal, far bigger only shows a part.
+        // Size against the field: too small is a smudge, a frame-filler is ideal, far bigger only shows a part.
         if let a = size {
+            let big = 100 * CameraField.current.long / 77          // 100′ on an S50's 77′ field
             let lo = o.t == "GCl" || o.t == "PN" ? 3.0 : 6.0
             var f: Double
             if a < lo { f = max(0.05, a / lo * 0.4) }
             else if a < 20 { f = 0.4 + 0.6 * (a - lo) / (20 - lo) }
-            else if a <= 100 { f = 1 }
-            else { f = max(0.6, 1 - (a - 100) / 400) }
+            else if a <= big { f = 1 }
+            else { f = max(0.6, 1 - (a - big) / 400) }
             q *= f
-            if a >= 20 && a <= 100 { why.append(String(format: "%.0f′ — fills the frame", a)) }
-            else if a > 100 { why.append(String(format: "%.0f′ — bigger than the frame", a)) }
+            if a >= 20 && a <= big { why.append(String(format: "%.0f′ — fills the frame", a)) }
+            else if a > big { why.append(String(format: "%.0f′ — bigger than the frame", a)) }
         } else {
             q *= (o.c != nil || show != nil) ? 0.5 : 0.2
         }
@@ -160,9 +158,15 @@ public enum AutoPlanner {
                         object: t.object, q: t.quality, why: t.why, clear: t.clear.map(Double.init), alt: t.alt.map(Double.init))
         }
         // Your picks: one already among the candidates (perhaps spelt "M 31") takes its place under your name.
-        for p in pinned where !cands.contains(where: { $0.target.name == p.name }) {
+        for p in pinned {
+            if p.framing == nil, let k = cands.firstIndex(where: { $0.target.name == p.name }) {
+                cands[k].target.slots = p.slots
+                if let f = p.filter { cands[k].target.filter = f }
+                continue
+            }
             if p.framing == nil, let k = cands.firstIndex(where: { $0.target.coord.separation(p.coord) < 0.6 }) {
                 cands[k].target.name = p.name
+                cands[k].target.slots = p.slots
                 if let f = p.filter { cands[k].target.filter = f }
                 continue
             }
@@ -171,7 +175,7 @@ public enum AutoPlanner {
             let v = NightPlanner.visibility(p.aim, site: site, horizon: horizon, grid: g, options: o, radius: p.fieldRadius)
             let obj = Catalogs.shared.resolve(p.name).flatMap { $0.coord.separation(p.coord) < 0.6 ? $0 : nil }
             cands.append(Cand(target: PlanTarget(name: p.name, coord: p.coord, wantedMinutes: variety.capMinutes, filter: p.filter,
-                                                 framing: p.framing),
+                                                 framing: p.framing, slots: p.slots),
                               object: obj, q: obj.map { quality($0).0 } ?? 1, why: "your pick", clear: v.clear, alt: v.alt))
         }
         cands.sort { $0.q > $1.q }

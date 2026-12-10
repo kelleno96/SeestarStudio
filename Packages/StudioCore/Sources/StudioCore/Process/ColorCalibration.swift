@@ -71,7 +71,7 @@ public enum ColorCalibration {
         guard img.channels == 3 else { return ColorCalibrationResult(image: img, factors: [1], starsUsed: 0, method: "Mono image", points: []) }
         let (neutral, _) = neutralizeBackground(img)
         if mode == .backgroundOnly {
-            return ColorCalibrationResult(image: neutral, factors: [1, 1, 1], starsUsed: 0, method: "Background neutralized", points: [])
+            return ColorCalibrationResult(image: neutralizeClipped(neutral, source: img), factors: [1, 1, 1], starsUsed: 0, method: "Background neutralized", points: [])
         }
         var points = [(Double, Double, Double)]()
         var ratios = [(Double, Double)]()
@@ -140,16 +140,58 @@ public enum ColorCalibration {
                     : "Not enough stars — background neutralized only"
             }
         }
-        // Normalise so the smallest factor is 1, and apply around the background level (data is linear float).
-        let mn = factors.min() ?? 1
-        factors = factors.map { $0 / mn }
+        // Normalise so the largest factor is 1, and apply around the background level (data is linear float).
+        // Scaling down never lifts a pixel past the clip level (the stretch adapts to the overall level, so
+        // nothing is lost); scaling up turned the brightest nebula into a pile of clipped, white pixels.
+        let mx = factors.max() ?? 1
+        factors = factors.map { $0 / mx }
         let bgL = Stats.clippedMedianSigma(Stats.sample(neutral.luminance())).median
         var out = neutral
         for c in 0..<3 {
             let f = factors[c]
             for k in (c * img.planeSize)..<((c + 1) * img.planeSize) { out.data[k] = (out.data[k] - bgL) * f + bgL }
         }
+        out = neutralizeClipped(out, source: img)
         return ColorCalibrationResult(image: out, factors: factors, starsUsed: points.isEmpty ? 0 : points.count, method: method,
                                       points: points.map { (bv: $0.0, rg: $0.1, bg: $0.2) })
+    }
+
+    /// The level at which each channel of `img` clips, or nil if it doesn't: Seestar's stacks white-balance
+    /// before clipping, so each channel tops out at its own value (e.g. R 0.94, B 1.0), shared by many pixels.
+    static func clipLevels(_ img: Image) -> [Float?] {
+        (0..<img.channels).map { c in
+            let p = img.data[(c * img.planeSize)..<((c + 1) * img.planeSize)]
+            guard let mx = p.max(), mx > 0.3 else { return nil }
+            var n = 0
+            for v in p where v >= mx * 0.9995 { n += 1; if n >= 16 { return mx } }
+            return nil
+        }
+    }
+
+    /// Where the sensor clipped, the colour is unknown, and white balance turns the clipped core into a
+    /// tinted plateau (each channel stopped at a different level, then got a different factor). Roll those
+    /// pixels off to neutral, at the brightest of their channels, over the last 15% below the clip level,
+    /// so there is no edge.
+    public static func neutralizeClipped(_ img: Image, source: Image) -> Image {
+        guard img.channels == 3, source.channels == 3 else { return img }
+        let lv = clipLevels(source)
+        guard lv.contains(where: { $0 != nil }) else { return img }
+        var out = img
+        let n = img.planeSize
+        out.data.withUnsafeMutableBufferPointer { o in
+            source.data.withUnsafeBufferPointer { src in
+                parallelRows(img.height) { y in
+                    for i in (y * img.width)..<((y + 1) * img.width) {
+                        var t: Float = 0
+                        for c in 0..<3 { if let L = lv[c] { t = max(t, src[c * n + i] / L) } }
+                        guard t > 0.85 else { continue }
+                        let x = min(1, (t - 0.85) / 0.15), w = x * x * (3 - 2 * x)
+                        let top = max(o[i], o[n + i], o[2 * n + i])
+                        for c in 0..<3 { o[c * n + i] += (top - o[c * n + i]) * w }
+                    }
+                }
+            }
+        }
+        return out
     }
 }

@@ -8,9 +8,57 @@ public struct PlanTarget: Codable, Sendable, Hashable, Identifiable {
     public var filter: String?
     /// Custom framing (centre, turn, mosaic size); nil = one frame centred on the object.
     public var framing: Framing?
+    /// Times you've set for it. When there are any, it's imaged at exactly these times (and `wantedMinutes`
+    /// is ignored); the rest of the night is scheduled around them. nil or empty = the planner chooses.
+    public var slots: [TimeSlot]?
     public var id: String { name }
-    public init(name: String, coord: SkyCoord, wantedMinutes: Double = 120, filter: String? = nil, framing: Framing? = nil) {
+    public var hasSetTimes: Bool { !(slots ?? []).isEmpty }
+    public init(name: String, coord: SkyCoord, wantedMinutes: Double = 120, filter: String? = nil, framing: Framing? = nil,
+                slots: [TimeSlot]? = nil) {
         self.name = name; self.coord = coord; self.wantedMinutes = wantedMinutes; self.filter = filter; self.framing = framing
+        self.slots = slots
+    }
+}
+
+/// A time of night, kept as minutes after noon on the night's first day so a plan carries over from one
+/// night to the next: 22:30 is 630, 01:15 (after midnight) is 795.
+public struct TimeSlot: Codable, Sendable, Hashable {
+    public var from: Double
+    public var to: Double
+    public init(from: Double, to: Double) { self.from = from; self.to = to }
+
+    public var minutes: Double { to - from }
+
+    /// Noon on the day a night starts (a night starting after midnight still belongs to the evening before).
+    public static func noon(of nightStart: Date, calendar: Calendar = .current) -> Date {
+        let day = calendar.startOfDay(for: nightStart.addingTimeInterval(-12 * 3600))
+        return calendar.date(byAdding: .hour, value: 12, to: day) ?? day.addingTimeInterval(12 * 3600)
+    }
+    public init(from a: Date, to b: Date, noon: Date) {
+        from = a.timeIntervalSince(noon) / 60; to = b.timeIntervalSince(noon) / 60
+    }
+    public func dates(noon: Date) -> (start: Date, end: Date) {
+        (noon.addingTimeInterval(from * 60), noon.addingTimeInterval(to * 60))
+    }
+    public func overlaps(_ o: TimeSlot) -> Bool { from < o.to && o.from < to }
+
+    /// Slots sorted, with overlapping or touching ones joined.
+    public static func merged(_ slots: [TimeSlot]) -> [TimeSlot] {
+        var out = [TimeSlot]()
+        for s in slots.sorted(by: { $0.from < $1.from }) where s.to > s.from {
+            if let last = out.last, s.from <= last.to { out[out.count - 1].to = max(last.to, s.to) } else { out.append(s) }
+        }
+        return out
+    }
+    /// `slots` with `cut` taken out (a slot may split in two).
+    public static func subtract(_ slots: [TimeSlot], _ cut: TimeSlot) -> [TimeSlot] {
+        slots.flatMap { s -> [TimeSlot] in
+            guard s.overlaps(cut) else { return [s] }
+            var parts = [TimeSlot]()
+            if s.from < cut.from { parts.append(TimeSlot(from: s.from, to: cut.from)) }
+            if cut.to < s.to { parts.append(TimeSlot(from: cut.to, to: s.to)) }
+            return parts
+        }
     }
 }
 
@@ -52,7 +100,7 @@ public struct NightPlan: Sendable {
 public enum NightPlanner {
     public struct Options: Sendable {
         public var step: TimeInterval = 300                 // 5-minute resolution
-        public var fieldRadius: Double = 0.8                // telephoto field ≈ 0.7° × 1.3°
+        public var fieldRadius: Double = CameraField.current.radius   // half the telephoto field's diagonal
         public var minClear: Double = 0.85
         public var minAltitude: Double = 15                 // below this, even clear sky is murky
         public var minBlockMinutes: Double = 20             // not worth a slew + refocus for less
@@ -132,8 +180,31 @@ public enum NightPlanner {
         var current: String? = nil, blockStart = 0, settleUntil = 0
         let minSteps = Int((o.minBlockMinutes * 60 / o.step).rounded(.up))
         let settleSteps = min(n, Int((o.settleMinutes * 60 / o.step).rounded()))
+
+        // Times you've set come first, exactly as set (first target wins an overlap); the planner fills the
+        // rest, keeping clear of every grid step a set time touches.
+        var reserved = [Bool](repeating: false, count: n)
+        let noon = TimeSlot.noon(of: start)
+        let night = TimeSlot(from: start, to: g.end, noon: noon)
+        var taken = [TimeSlot]()
+        for t in targets {
+            for s in t.slots ?? [] {
+                var parts = [TimeSlot(from: max(s.from, night.from), to: min(s.to, night.to))].filter { $0.to > $0.from }
+                for tk in taken { parts = TimeSlot.subtract(parts, tk) }
+                for p in parts where p.minutes >= 1 {
+                    taken.append(p)
+                    let (a, b) = p.dates(noon: noon)
+                    blocks.append(PlanBlock(target: t.name, start: a, end: b))
+                    let i0 = max(0, Int(floor(a.timeIntervalSince(start) / o.step + 1e-6)))
+                    let i1 = min(n, Int(ceil(b.timeIntervalSince(start) / o.step - 1e-6)))
+                    if i0 < i1 { for i in i0..<i1 { reserved[i] = true } }
+                }
+            }
+        }
+        let flexible = targets.filter { !$0.hasSetTimes }
+
         func clearRun(_ name: String, from i: Int) -> Int {
-            var k = i; while k < n, vis[name]![k] >= o.minClear { k += 1 }; return k - i
+            var k = i; while k < n, !reserved[k], vis[name]![k] >= o.minClear { k += 1 }; return k - i
         }
         func close(at i: Int) {
             // A stretch that never got past its slew & centring time isn't a block worth scheduling.
@@ -144,6 +215,7 @@ public enum NightPlanner {
             current = nil
         }
         for i in 0..<n {
+            if reserved[i] { if current != nil { close(at: i) }; continue }
             if let c = current {
                 if i < settleUntil { continue }                     // slewing to it and plate-solving
                 let stillClear = vis[c]![i] >= o.minClear
@@ -153,7 +225,7 @@ public enum NightPlanner {
             }
             // The block starts at i, so every step of the settle *and* of the minimum imaging stretch
             // has to be clear sky from here.
-            let candidates = targets.filter { t in
+            let candidates = flexible.filter { t in
                 (got[t.name] ?? 0) < (wanted[t.name] ?? 0) && clearRun(t.name, from: i) >= minSteps + settleSteps
             }
             guard let pick = candidates.min(by: { a, b in
@@ -165,6 +237,6 @@ public enum NightPlanner {
             if settleSteps == 0 { got[pick.name, default: 0] += o.step / 60 }
         }
         close(at: n)
-        return blocks
+        return blocks.sorted { $0.start < $1.start }
     }
 }

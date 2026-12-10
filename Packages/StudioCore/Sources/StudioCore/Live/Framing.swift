@@ -18,8 +18,10 @@ public struct Framing: Codable, Sendable, Hashable {
         self.offsetEast = offsetEast; self.offsetNorth = offsetNorth; self.angle = angle; self.width = width; self.height = height
     }
 
-    /// The telephoto field: 44′ × 77′ (1080 × 1920 px at 2.4″).
-    public static let fieldShort = 44.0, fieldLong = 77.0
+    /// The telephoto field, short and long side in arcminutes: as measured by the last plate solve
+    /// (see `CameraField`), 44′ × 77′ for a Seestar S50 until then.
+    public static var fieldShort: Double { CameraField.current.short }
+    public static var fieldLong: Double { CameraField.current.long }
     /// Panels overlap by this much of a frame so the mosaic can be matched and blended.
     public static let overlap = 0.12
 
@@ -100,6 +102,51 @@ public extension PlanTarget {
     /// Where to point: the framing's centre, or the object itself.
     var aim: SkyCoord { framing?.center(coord) ?? coord }
     /// Sky that has to be clear while imaging it, in degrees.
-    var fieldRadius: Double { max(0.8, framing?.extentRadius ?? 0) }
+    var fieldRadius: Double { max(CameraField.current.radius, framing?.extentRadius ?? 0) }
     var isMosaic: Bool { (framing?.width ?? 1) > 1.01 || (framing?.height ?? 1) > 1.01 }
+}
+
+/// The telephoto camera's field of view. Seestar models differ (the S50's 1920 × 1080 sensor sees about
+/// 44′ × 77′; the 3840 × 2160 sensors see nearly twice that each way), so rather than assume one, the field
+/// is measured: every plate solve of a telephoto frame (`Centering.solve`) records it, and it's remembered
+/// between launches.
+public struct CameraField: Codable, Sendable, Equatable {
+    public var short: Double      // arcminutes
+    public var long: Double
+    public init(short: Double, long: Double) { self.short = min(short, long); self.long = max(short, long) }
+
+    public static let s50 = CameraField(short: 44, long: 77)
+    /// Half the diagonal, in degrees: sky that has to be clear around the centre for one frame.
+    public var radius: Double { (short * short + long * long).squareRoot() / 2 / 60 }
+
+    /// From a solved frame: its pixel size times the measured scale.
+    public init(width: Int, height: Int, arcsecPerPixel: Double) {
+        self.init(short: Double(min(width, height)) * arcsecPerPixel / 60, long: Double(max(width, height)) * arcsecPerPixel / 60)
+    }
+
+    private static let key = "cameraFieldArcmin"
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cached: CameraField?
+
+    public static var current: CameraField {
+        lock.lock(); defer { lock.unlock() }
+        if let c = cached { return c }
+        let c = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(CameraField.self, from: $0) } ?? .s50
+        cached = c
+        return c
+    }
+
+    /// Remember a measured field. Ignores implausible values and changes under 2% (solve noise).
+    @discardableResult
+    public static func record(_ f: CameraField) -> Bool {
+        guard f.short > 15, f.long < 400, f.long / f.short > 1.3, f.long / f.short < 2.2 else { return false }
+        let old = current
+        guard abs(f.long - old.long) / old.long > 0.02 || abs(f.short - old.short) / old.short > 0.02 else { return false }
+        lock.lock(); cached = f; lock.unlock()
+        UserDefaults.standard.set(try? JSONEncoder().encode(f), forKey: key)
+        return true
+    }
+
+    /// For tests: forget the measured field (or set one) without touching saved settings.
+    public static func override(_ f: CameraField?) { lock.lock(); cached = f ?? .s50; lock.unlock() }
 }

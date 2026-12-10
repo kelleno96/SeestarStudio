@@ -139,7 +139,20 @@ mosaic, not just the centre, against your trees.
 
 The plan only images a target while it's above the altitude floor and its whole field is in surveyed
 clear sky (checked every 5 minutes). The **Schedule** card below shows every target's row — scheduled
-blocks, and clear vs blocked stretches.
+blocks, and clear vs blocked stretches (green and red).
+
+**Setting times yourself.** The planner picks times unless you set them:
+
+- **Drag along a target's row** to set a time for it. Draw more than one to come back to it later in the night.
+- **Drag a block** to move it, or drag either end to make it longer or shorter. Dragging one of the
+  planner's dashed blocks turns it into a time you've set.
+- **Right-click** a block to remove it, or to let the planner choose again.
+- In an object's details, **When** lists its times with exact start and end fields, plus **Add another
+  time**.
+
+A target with times set is imaged only at those times; everything else is planned around them. If you set
+a time that's already taken by another target, that target gives the time up. A warning appears under the
+schedule when a time you set falls where the target is low or behind something.
 
 **Your sky** (at the bottom) holds the sky-map tools from Part 5: re-map, rebuild, the panorama, and
 the Paint clear / Paint blocked brushes, which work on the chart above too.
