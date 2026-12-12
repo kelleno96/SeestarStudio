@@ -54,15 +54,17 @@ public struct DenoiseOptions: Codable, Hashable, Sendable {
     public var luminance: Float = 0.5     // 0...1
     public var chrominance: Float = 0.7
     public var detailProtection: Float = 0.5
+    public var aiStrength: Float = 0.8    // 0...1, blend weight of the AI (GraXpert) denoise towards fully-denoised
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case method, luminance, chrominance, detailProtection }
+    enum CodingKeys: String, CodingKey { case method, luminance, chrominance, detailProtection, aiStrength }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         method = try c.decodeIfPresent(DenoiseMethod.self, forKey: .method) ?? .classical
         luminance = try c.decodeIfPresent(Float.self, forKey: .luminance) ?? 0.5
         chrominance = try c.decodeIfPresent(Float.self, forKey: .chrominance) ?? 0.7
         detailProtection = try c.decodeIfPresent(Float.self, forKey: .detailProtection) ?? 0.5
+        aiStrength = try c.decodeIfPresent(Float.self, forKey: .aiStrength) ?? 0.8
     }
 }
 
@@ -72,12 +74,13 @@ public struct DenoiseOptions: Codable, Hashable, Sendable {
 /// `.classical` is the multiscale wavelet thresholding this app has always had, named for the PixInsight
 /// tool it mirrors — per-scale-level thresholding of the detail layers with detail protection.
 ///
-/// A trained-network method (GraXpert's own denoiser) was investigated and is *not* here: the model is
-/// obtainable and its ONNX form verifies correct, but the only published CoreML conversion of it outputs
-/// zeros, and Microsoft does not ship ONNX Runtime for macOS as an xcframework or a Swift module. Wiring
-/// one of those in is a dependency decision, not an implementation detail.
+/// `.ai` is GraXpert's own denoiser (a trained network), run as the upstream tiled algorithm on a CoreML
+/// conversion of its 3.0.2 ONNX weights. The conversion is verified against the ONNX reference and the
+/// weights are a 478 MB first-use download (see `GraXpertDenoiseModel`); until they are installed — or
+/// if inference fails — `Denoise.run` falls back to `.classical` so the render never breaks.
 public enum DenoiseMethod: String, Codable, CaseIterable, Sendable, Identifiable {
     case classical = "Multiscale wavelet"
+    case ai = "AI (GraXpert)"
     public var id: String { rawValue }
 }
 
@@ -86,6 +89,12 @@ public enum Denoise {
     public static func run(_ img: Image, _ o: DenoiseOptions) -> Image {
         switch o.method {
         case .classical: return multiscale(img, o)
+        case .ai:
+            // The verified CoreML conversion of GraXpert's denoiser. The weights are a first-use download;
+            // if they are not installed yet, or inference fails, fall back to the classical method so the
+            // (non-throwing) render never breaks — the tool prompts for the download.
+            if let out = try? GraXpertDenoise.run(img, strength: o.aiStrength) { return out }
+            return multiscale(img, o)
         }
     }
 

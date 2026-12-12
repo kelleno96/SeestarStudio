@@ -161,8 +161,32 @@ struct StarsTool: View {
     }
 }
 
+/// Download state for the AI denoise weights, owned by the noise-reduction tool. Mirrors how the live
+/// view holds the sky-segmentation download (`LiveModel.downloadSkyModel`).
+@MainActor @Observable
+final class DenoiseModelDownloader {
+    var installed = GraXpertDenoiseModel.isInstalled
+    var progress: Double? = nil
+
+    func start() {
+        guard progress == nil, !installed else { return }
+        progress = 0
+        Task {
+            do {
+                try await GraXpertDenoiseModel.download { f in Task { @MainActor in self.progress = f } }
+                self.installed = true
+            } catch {
+                // leave it uninstalled so the prompt stays up and the download can be retried
+            }
+            self.progress = nil
+        }
+    }
+}
+
 struct DenoiseTool: View {
     @Binding var recipe: EditRecipe
+    @State private var downloader = DenoiseModelDownloader()
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if DenoiseMethod.allCases.count > 1 {
@@ -172,11 +196,35 @@ struct DenoiseTool: View {
             } else {
                 Text(recipe.denoise.method.rawValue).font(.caption.weight(.medium))
             }
-            Text("Splits the image into scale levels and thresholds the noise out of each detail layer, keeping the structure below the threshold by however much protection you ask for. PixInsight's MultiscaleNoiseReduction.")
-                .font(.caption).foregroundStyle(Theme.muted)
-            SliderRow(label: "Luminance", value: $recipe.denoise.luminance, range: 0...1)
-            SliderRow(label: "Color noise", value: $recipe.denoise.chrominance, range: 0...1)
-            SliderRow(label: "Detail protection", value: $recipe.denoise.detailProtection, range: 0...1)
+            if recipe.denoise.method == .ai {
+                Text("GraXpert's trained denoiser, run tile-by-tile over the frame on a CoreML conversion of its 3.0.2 model. Inference is on the CPU, so a large master takes a while.")
+                    .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                if downloader.installed {
+                    SliderRow(label: "Strength", value: $recipe.denoise.aiStrength, range: 0...1)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("The AI weights are a one-time 478 MB download (CC BY-NC-SA 4.0, non-commercial). Until they are installed this method falls back to the multiscale wavelet denoise.")
+                            .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            if let f = downloader.progress {
+                                ProgressView(value: f).frame(width: 160)
+                                Text("\(Int(f * 100))%").font(.caption).monospacedDigit().foregroundStyle(Theme.muted)
+                            } else {
+                                Button("Download AI model") { downloader.start() }
+                            }
+                            Link("License", destination: GraXpertDenoiseModel.licenseURL).font(.caption)
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Theme.panel))
+                }
+            } else {
+                Text("Splits the image into scale levels and thresholds the noise out of each detail layer, keeping the structure below the threshold by however much protection you ask for. PixInsight's MultiscaleNoiseReduction.")
+                    .font(.caption).foregroundStyle(Theme.muted)
+                SliderRow(label: "Luminance", value: $recipe.denoise.luminance, range: 0...1)
+                SliderRow(label: "Color noise", value: $recipe.denoise.chrominance, range: 0...1)
+                SliderRow(label: "Detail protection", value: $recipe.denoise.detailProtection, range: 0...1)
+            }
         }
     }
 }
