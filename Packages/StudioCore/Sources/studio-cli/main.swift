@@ -85,6 +85,13 @@ if args.count > 3 && args[1] == "skymodel" && args[2] == "install" {
     exit(0)
 }
 
+// `studio-cli graxpert install <file>` — verify and install a local copy of the AI denoise weights.
+if args.count > 3 && args[1] == "graxpert" && args[2] == "install" {
+    try GraXpertDenoiseModel.install(from: URL(fileURLWithPath: args[3]))
+    print("installed at \(GraXpertDenoiseModel.localURL.path)")
+    exit(0)
+}
+
 // `studio-cli skymap <survey folder> <out dir> [--eq]` — stitch a saved sweep, segment it, write horizon.json,
 // pano.jpg and overlay.png. Weights: the installed model, or $SKY_WEIGHTS.
 if args.count > 3 && args[1] == "skymap" {
