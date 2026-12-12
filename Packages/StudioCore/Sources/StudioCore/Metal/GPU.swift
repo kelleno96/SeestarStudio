@@ -125,6 +125,22 @@ public final class GPU: @unchecked Sendable {
         }
     }
 
+    /// Direct 2-D convolution with an arbitrary kernel of odd side `2*radius+1`, row-major and already
+    /// normalised. Used where the kernel is not separable in the image axes — the anisotropic PSF of a
+    /// deconvolution, whose principal axes are tilted with respect to the frame.
+    public func convolve2d(_ src: Image, kernel: [Float], radius: Int) -> Image {
+        autoreleasepool {
+            let w = src.width, h = src.height, n = src.data.count
+            let a = buffer(src.data), out = buffer(count: n), kb = buffer(kernel)
+            var dims = SIMD4<Int32>(Int32(w), Int32(h), Int32(src.channels), Int32(radius))
+            self.run("conv2d", width: w, height: h * src.channels) { e in
+                e.setBuffer(a, offset: 0, index: 0); e.setBuffer(out, offset: 0, index: 1)
+                e.setBuffer(kb, offset: 0, index: 2); e.setBytes(&dims, length: 16, index: 3)
+            }
+            return Image(width: w, height: h, channels: src.channels, data: GPU.read(out, count: n))
+        }
+    }
+
     /// À trous (B3-spline, holes) smoothing at a given scale — used by wavelet transforms.
     public func atrous(_ src: Image, scale: Int) -> Image {
         autoreleasepool {
@@ -239,6 +255,24 @@ public final class GPU: @unchecked Sendable {
         float acc = 0;
         if (dir == 0) { for (int i = -r; i <= r; i++) acc += k[i + r] * p[y * w + clamp(x + i, 0, w - 1)]; }
         else { for (int i = -r; i <= r; i++) acc += k[i + r] * p[clamp(y + i, 0, h - 1) * w + x]; }
+        o[c * w * h + y * w + x] = acc;
+    }
+
+    kernel void conv2d(device const float* s [[buffer(0)]], device float* o [[buffer(1)]],
+                       device const float* k [[buffer(2)]], constant int4& dims [[buffer(3)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+        int w = dims.x, h = dims.y, r = dims.w;
+        int x = gid.x, yy = gid.y;
+        if (x >= w || yy >= h * dims.z) return;
+        int c = yy / h, y = yy - c * h;
+        device const float* p = s + c * w * h;
+        int side = 2 * r + 1;
+        float acc = 0;
+        for (int j = -r; j <= r; j++) {
+            device const float* row = p + clamp(y + j, 0, h - 1) * w;
+            device const float* kr = k + (j + r) * side;
+            for (int i = -r; i <= r; i++) acc += kr[i + r] * row[clamp(x + i, 0, w - 1)];
+        }
         o[c * w * h + y * w + x] = acc;
     }
 

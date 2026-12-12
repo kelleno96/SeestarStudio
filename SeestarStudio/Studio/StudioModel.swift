@@ -34,7 +34,6 @@ final class StudioModel {
     var annotations: [Annotation] = []
     var exportProgress: String?
     var masterSize: (Int, Int) = (0, 0)
-
     private var master: StudioCore.Image?
     private var header = FITSHeader()
     private var proxy: StudioPipeline?

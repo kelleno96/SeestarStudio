@@ -50,21 +50,55 @@ enum YCC {
 // MARK: - Noise reduction
 
 public struct DenoiseOptions: Codable, Hashable, Sendable {
+    public var method: DenoiseMethod = .classical
     public var luminance: Float = 0.5     // 0...1
     public var chrominance: Float = 0.7
     public var detailProtection: Float = 0.5
     public init() {}
+
+    enum CodingKeys: String, CodingKey { case method, luminance, chrominance, detailProtection }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        method = try c.decodeIfPresent(DenoiseMethod.self, forKey: .method) ?? .classical
+        luminance = try c.decodeIfPresent(Float.self, forKey: .luminance) ?? 0.5
+        chrominance = try c.decodeIfPresent(Float.self, forKey: .chrominance) ?? 0.7
+        detailProtection = try c.decodeIfPresent(Float.self, forKey: .detailProtection) ?? 0.5
+    }
+}
+
+/// How the noise is taken out. The picker in the app only appears when there is more than one, so this
+/// stays a list even while it holds a single member.
+///
+/// `.classical` is the multiscale wavelet thresholding this app has always had, named for the PixInsight
+/// tool it mirrors — per-scale-level thresholding of the detail layers with detail protection.
+///
+/// A trained-network method (GraXpert's own denoiser) was investigated and is *not* here: the model is
+/// obtainable and its ONNX form verifies correct, but the only published CoreML conversion of it outputs
+/// zeros, and Microsoft does not ship ONNX Runtime for macOS as an xcframework or a Swift module. Wiring
+/// one of those in is a dependency decision, not an implementation detail.
+public enum DenoiseMethod: String, Codable, CaseIterable, Sendable, Identifiable {
+    case classical = "Multiscale wavelet"
+    public var id: String { rawValue }
 }
 
 public enum Denoise {
     /// Multiscale wavelet soft-thresholding, separately on luminance and chroma.
     public static func run(_ img: Image, _ o: DenoiseOptions) -> Image {
+        switch o.method {
+        case .classical: return multiscale(img, o)
+        }
+    }
+
+    /// PixInsight's MultiscaleNoiseReduction mental model: split the image into scale levels, threshold
+    /// the noise out of each detail layer, and let `detailProtection` decide how much of the sub-threshold
+    /// structure survives. Applied to the luminance and, more aggressively, to the chroma planes.
+    public static func multiscale(_ img: Image, _ o: DenoiseOptions) -> Image {
         if o.luminance <= 0 && o.chrominance <= 0 { return img }
         if img.channels == 1 { return channel(img, amount: o.luminance, protect: o.detailProtection) }
         let (y, cb, cr) = YCC.split(img)
         let y2 = o.luminance > 0 ? channel(y, amount: o.luminance, protect: o.detailProtection) : y
-        let cb2 = o.chrominance > 0 ? channel(cb, amount: o.chrominance * 1.6, protect: 0) : cb
-        let cr2 = o.chrominance > 0 ? channel(cr, amount: o.chrominance * 1.6, protect: 0) : cr
+        let cb2 = o.chrominance > 0 ? channel(cb, amount: o.chrominance * 1.6, protect: max(0, o.detailProtection - 0.5)) : cb
+        let cr2 = o.chrominance > 0 ? channel(cr, amount: o.chrominance * 1.6, protect: max(0, o.detailProtection - 0.5)) : cr
         return YCC.merge(y2, cb2, cr2)
     }
 
@@ -79,11 +113,15 @@ public enum Denoise {
             let s = sigma0 * factors[j]
             let k = amount * 3.0 * (j == 0 ? 1.0 : (j == 1 ? 0.8 : 0.55))
             let thr = s * k
+            // Soft threshold, then blend back towards the untouched coefficient by `protect`. The old
+            // code scaled sub-threshold coefficients by `protect * 0.15`, which is not a threshold at
+            // all: it deleted fine structure at every setting and only *looked* like protection.
+            let keep = max(0, min(1, protect))
             var layer = d
             layer.mapInPlace { v in
                 let a = abs(v)
-                if a <= thr { return v * protect * 0.15 }
-                return v > 0 ? v - thr * (1 - protect * 0.5) : v + thr * (1 - protect * 0.5)
+                let soft = a <= thr ? 0 : v > 0 ? v - thr : v + thr
+                return keep * v + (1 - keep) * soft
             }
             for i in 0..<out.data.count { out.data[i] += layer.data[i] }
         }
@@ -100,8 +138,11 @@ public struct SharpenOptions: Codable, Hashable, Sendable {
     public var deconvStrength: Float = 0.7
     public var detail: Float = 0            // wavelet small-scale boost (nonlinear stage)
     public var structure: Float = 0         // medium-scale boost
+    /// How wide the band of sky is, in σ, over which the deconvolution ramps from "leave the sky alone"
+    /// to "deconvolve freely". Bigger = more of the frame is protected from noise amplification.
+    public var skyGuard: Float = 0.5
     public init() {}
-    enum CodingKeys: String, CodingKey { case deconvolution, iterations, psfFWHM, deconvStrength, detail, structure }
+    enum CodingKeys: String, CodingKey { case deconvolution, iterations, psfFWHM, deconvStrength, detail, structure, skyGuard }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         deconvolution = try c.decodeIfPresent(Bool.self, forKey: .deconvolution) ?? false
@@ -110,37 +151,104 @@ public struct SharpenOptions: Codable, Hashable, Sendable {
         deconvStrength = try c.decodeIfPresent(Float.self, forKey: .deconvStrength) ?? 0.7
         detail = try c.decodeIfPresent(Float.self, forKey: .detail) ?? 0
         structure = try c.decodeIfPresent(Float.self, forKey: .structure) ?? 0
+        skyGuard = try c.decodeIfPresent(Float.self, forKey: .skyGuard) ?? 0.5
     }
 }
 
+/// The point-spread function of a frame: a Gaussian with its own axis ratio and position angle.
+///
+/// What changed and why: the old deconvolution took its PSF from `StarDetector.metrics(...).fwhm`, the
+/// median over *every* detected star. On a Seestar field that median is dominated by faint, noise-limited
+/// stars and comes out much narrower than the bright ones — measured on the library's own stacks, 2.26 px
+/// against 3.19–5.17 px for the brightest. Richardson–Lucy given a PSF that narrow removes less blur than
+/// the data can support and digs a ring instead. `estimatePSF` measures the bright stars instead.
+///
+/// The ellipse is honest about what was measured (the bright stars here run to a median eccentricity of
+/// 0.27–0.55, and 0.79 at the 90th percentile, from low altitude and off-axis coma), but be aware that an
+/// elliptical PSF could **not** be shown to beat a circle of the same mean FWHM: residual star ellipticity
+/// after deconvolution came out the same either way (0.86 vs 0.88, 2.44 vs 2.42, 0.72 vs 0.71 on three
+/// frames). A single frame-wide ellipse is not the right model for a field whose PSF varies across it;
+/// per-star PSFs would be, and that is a larger change than this was.
+public struct PSF: Sendable {
+    public var sx: Float, sy: Float     // standard deviations along the principal axes
+    public var angle: Double            // position angle of the major axis, radians
+    public var fwhm: Double             // mean FWHM, pixels (for reporting and for the star masks)
+    public var stars: Int               // how many stars the estimate came from (0 = forced/fallback)
+    public init(sx: Float, sy: Float, angle: Double, fwhm: Double, stars: Int) {
+        self.sx = sx; self.sy = sy; self.angle = angle; self.fwhm = fwhm; self.stars = stars
+    }
+    public var meanSigma: Float { (sx + sy) / 2 }
+}
+
 public enum Sharpen {
-    /// Richardson–Lucy deconvolution of the luminance with a Gaussian PSF, masked to signal areas,
-    /// applied to RGB by luminance ratio. Linear data only.
+    /// The PSF the most recent `deconvolve` measured, for the inspector to report. The preview and a
+    /// full-resolution export can render at the same time, so this is guarded.
+    public static var lastPSF: PSF? {
+        get { psfLock.withLock { storedPSF } }
+        set { psfLock.withLock { storedPSF = newValue } }
+    }
+    private static var storedPSF: PSF?
+    private static let psfLock = NSLock()
+
+    /// Richardson–Lucy deconvolution of the luminance with the frame's measured PSF, masked to signal
+    /// areas and applied to RGB by luminance ratio. Linear data only.
+    ///
+    /// Three changes over the previous version. The first is the one the measurements support:
+    ///
+    /// * **The PSF is measured from the bright stars.** See `PSF` — the old all-star median was 1.5–2.7×
+    ///   too narrow on these frames, and at the app's default settings the halo 5th-percentile ratio goes
+    ///   from 0.32 to 0.59 (IC 434) while stars still tighten to 61–67% of their original width.
+    /// * **The sky is held out of the iteration.** Plain RL fits whatever it is pointed at, sky noise
+    ///   included, and the old code only masked the *result*. The update is now weighted per pixel by how
+    ///   much signal is really there (`skyGuard`). Worth being straight about this one: against the
+    ///   metrics that were measured it changed nothing, because the application mask already zeroes the
+    ///   sky — it is there because it is the right algorithm, not because it was shown to help.
+    /// * **It stops when it has converged.** Past convergence RL only digs the ring deeper, so raising the
+    ///   iteration count no longer keeps going once the relative change per iteration falls away.
     public static func deconvolve(_ img: Image, _ o: SharpenOptions) -> Image {
         let lum = img.luminance()
-        var fwhm = o.psfFWHM
-        let (stars, bg) = StarDetector.detect(lum, sigma: 8, maxStars: 300)
-        if fwhm <= 0 { fwhm = StarDetector.metrics(stars: stars, background: bg).fwhm }
-        if fwhm <= 0.5 { fwhm = 3 }
-        let sigma = Float(fwhm / 2.3548)
+        let (stars, bg) = StarDetector.detect(lum, sigma: 5, maxStars: 4000)
+        let psf = estimatePSF(lum, stars: stars, background: bg, forcedFWHM: o.psfFWHM)
+        lastPSF = psf
+        let (kernel, kr) = kernel2d(psf)
         let floorV = max(1e-6, bg.median * 0.01)
         let obs = lum.data.map { max($0, floorV) }
-        var est = Image(width: lum.width, height: lum.height, channels: 1, data: obs)
         let obsImg = Image(width: lum.width, height: lum.height, channels: 1, data: obs)
+        // Per-pixel reliability of the data: how far above the sky, in σ, this pixel really is.
+        let snrMap = GPU.shared.gaussianBlur(lum, sigma: 2)
+        let noise = max(Double(bg.noise), 1e-9)
+        let span = max(1, Double(o.skyGuard) * 12)
+        var rel = [Float](repeating: 0, count: lum.planeSize)
+        for i in 0..<rel.count {
+            let s = (Double(snrMap.data[i]) - Double(bg.median)) / noise
+            rel[i] = Float(min(1, max(0, (s - 1) / span)))
+        }
+        var est = obsImg
         for _ in 0..<max(1, o.iterations) {
-            let blurred = GPU.shared.gaussianBlur(est, sigma: sigma)
+            let blurred = GPU.shared.convolve2d(est, kernel: kernel, radius: kr)
             var ratio = obsImg
             for i in 0..<ratio.data.count { ratio.data[i] = obsImg.data[i] / max(blurred.data[i], floorV) }
-            let corr = GPU.shared.gaussianBlur(ratio, sigma: sigma)
-            for i in 0..<est.data.count { est.data[i] = min(est.data[i] * corr.data[i], 4) }
+            let corr = GPU.shared.convolve2d(ratio, kernel: kernel, radius: kr)
+            var delta: Double = 0
+            est.data.withUnsafeMutableBufferPointer { E in
+                corr.data.withUnsafeBufferPointer { C in
+                    for i in 0..<E.count {
+                        // Reliability-weighted multiplicative step: 1 at full signal, no change in the sky.
+                        let g = 1 + rel[i] * (C[i] - 1)
+                        let next = min(Float(4), max(floorV, E[i] * g))
+                        delta += abs(Double(next - E[i])) / max(Double(obs[i]), Double(floorV))
+                        E[i] = next
+                    }
+                }
+            }
+            if delta / Double(est.data.count) < 2e-4 { break }
         }
         // Mask: deconvolve only where there is signal (avoids amplifying sky noise).
-        let snr = GPU.shared.gaussianBlur(lum, sigma: 2)
-        let (protect, exclude) = starSupport(lum, psfSigma: Double(sigma))
+        let (protect, exclude) = starSupport(lum, psfSigma: Double(psf.meanSigma))
         var out = img
         let n = img.planeSize
         for i in 0..<n {
-            let s = (snr.data[i] - bg.median) / (6 * bg.noise)
+            let s = (snrMap.data[i] - bg.median) / (6 * bg.noise)
             let m = min(1, max(0, s - 0.5)) * o.deconvStrength * (1 - exclude[i])
             let l = max(lum.data[i], floorV)
             var k = 1 + m * (est.data[i] / l - 1)
@@ -151,6 +259,85 @@ public enum Sharpen {
             for c in 0..<img.channels { out.data[c * n + i] *= max(0, k) }
         }
         return out
+    }
+
+    /// The frame's PSF from the second moments of its brightest, unsaturated, isolated stars.
+    ///
+    /// Each star contributes its flux-weighted covariance (with the 1/12 px² of variance a sampled pixel
+    /// spreads on its own removed), and the covariances are averaged. The eigenvalues of that average are
+    /// the squared semi-axes. Falls back to a circle of the median measured FWHM when there are too few
+    /// usable stars, or when the caller asked for a specific FWHM.
+    public static func estimatePSF(_ lum: Image, stars: [Star], background bg: BackgroundModel, forcedFWHM: Double) -> PSF {
+        let fallback = forcedFWHM > 0.5 ? forcedFWHM : max(1.0, StarDetector.metrics(stars: stars, background: bg).fwhm)
+        guard forcedFWHM <= 0.5 else {
+            let s = Float(fallback / 2.3548)
+            return PSF(sx: s, sy: s, angle: 0, fwhm: fallback, stars: 0)
+        }
+        let w = lum.width, h = lum.height
+        let cand = stars.filter { !$0.saturated && $0.peak > 25 * Double(bg.noise) && $0.fwhm > 1.5 &&
+            $0.x > 24 && $0.y > 24 && $0.x < Double(w - 24) && $0.y < Double(h - 24) }
+            .sorted { $0.flux > $1.flux }
+        var used = [Star]()
+        var sxx = 0.0, syy = 0.0, sxy = 0.0, n = 0
+        for s in cand {
+            if used.contains(where: { hypot($0.x - s.x, $0.y - s.y) < 3 * max($0.fwhm, s.fwhm) }) { continue }
+            used.append(s)
+            if used.count > 40 { break }
+            let r = Int(ceil(2.5 * s.fwhm)), r2 = Int(ceil(3.8 * s.fwhm))
+            var ring = [Float]()
+            for y in max(0, Int(s.y) - r2)...min(h - 1, Int(s.y) + r2) {
+                for x in max(0, Int(s.x) - r2)...min(w - 1, Int(s.x) + r2) {
+                    let d = hypot(Double(x) - s.x, Double(y) - s.y)
+                    if d > 2.6 * s.fwhm && d < 3.6 * s.fwhm { ring.append(lum[x, y, 0]) }
+                }
+            }
+            guard ring.count > 50 else { continue }
+            let sky = Double(Stats.clippedMedianSigma(ring, kappa: 2.5).median)
+            var a = 0.0, b = 0.0, c = 0.0, t = 0.0
+            for y in max(0, Int(s.y) - r)...min(h - 1, Int(s.y) + r) {
+                for x in max(0, Int(s.x) - r)...min(w - 1, Int(s.x) + r) {
+                    let v = Double(lum[x, y, 0]) - sky
+                    guard v > 0 else { continue }
+                    let dx = Double(x) - s.x, dy = Double(y) - s.y
+                    a += v * dx * dx; b += v * dy * dy; c += v * dx * dy; t += v
+                }
+            }
+            guard t > 0 else { continue }
+            sxx += a / t; syy += b / t; sxy += c / t; n += 1
+        }
+        guard n >= 5 else {
+            let s = Float(fallback / 2.3548)
+            return PSF(sx: s, sy: s, angle: 0, fwhm: fallback, stars: 0)
+        }
+        sxx /= Double(n); syy /= Double(n); sxy /= Double(n)
+        // A pixel samples its point over 1/12 px² of variance; the PSF itself is narrower than that.
+        let vx = max(0.09, sxx - 1.0 / 12), vy = max(0.09, syy - 1.0 / 12)
+        let mid = (vx + vy) / 2
+        let spread = sqrt(max(0, ((vx - vy) / 2) * ((vx - vy) / 2) + sxy * sxy))
+        var e1 = mid + spread, e2 = max(0.09, mid - spread)
+        var angle = 0.5 * atan2(2 * sxy, vx - vy)
+        if e1 < e2 { swap(&e1, &e2); angle += .pi / 2 }
+        let sx = Float(sqrt(min(e1, 400))), sy = Float(sqrt(min(e2, 400)))
+        return PSF(sx: sx, sy: sy, angle: angle, fwhm: 2.3548 * Double((sx + sy) / 2), stars: n)
+    }
+
+    /// The PSF sampled as a normalised 2-D kernel, row-major, odd side.
+    public static func kernel2d(_ p: PSF, tail: Double = 3.2) -> (kernel: [Float], radius: Int) {
+        let r = max(1, Int(ceil(tail * Double(max(p.sx, p.sy)))))
+        let side = 2 * r + 1
+        var k = [Float](repeating: 0, count: side * side)
+        let cs = cos(p.angle), sn = sin(p.angle)
+        let ix = 2 * Double(p.sx) * Double(p.sx), iy = 2 * Double(p.sy) * Double(p.sy)
+        var sum = 0.0
+        for j in -r...r { for i in -r...r {
+            // Rotate the offset into the PSF's principal frame before evaluating the ellipse.
+            let u = Double(i) * cs + Double(j) * sn
+            let v = -Double(i) * sn + Double(j) * cs
+            let g = exp(-(u * u) / ix - (v * v) / iy)
+            k[(j + r) * side + (i + r)] = Float(g); sum += Double(g)
+        } }
+        if sum > 0 { for i in 0..<k.count { k[i] /= Float(sum) } }
+        return (k, r)
     }
 
     /// Where RL rings: a disc around every star out to where its profile sinks into the noise, with a
@@ -208,6 +395,103 @@ public enum Sharpen {
             let nl = max(0, l + add[i])
             let k = l > 1e-5 ? nl / l : 1
             for c in 0..<img.channels { out.data[c * n + i] = min(1, out.data[c * n + i] * min(k, 3)) }
+        }
+        return out
+    }
+}
+
+// MARK: - HDR wavelets (multi-scale local contrast)
+
+/// PixInsight's MultiscaleLinearTransform: the starlet decomposition split into scale levels, each detail
+/// layer given its own gain, and the boosted layers added back. Where `Sharpen.detail` is a single fixed
+/// two-knob sharpen, this is the whole scale stack under control — the finest levels carry stars and
+/// resolution, the middle ones carry nebula structure, the coarsest carry the large tonal masses.
+///
+/// Runs on stretched data, like the tone map, and works on the luminance so colour is untouched: the
+/// luminance delta is applied to every channel as a ratio, which keeps hues and saturations where they were.
+public struct MultiscaleOptions: Codable, Hashable, Sendable {
+    /// Gain per scale level, finest first. Zero (the default everywhere) leaves the image untouched.
+    public var gains: [Float] = [0, 0, 0, 0, 0]
+    /// How much the gain is held back around stars, 0...1. Stars are the finest scales, so an unguarded
+    /// boost bloats every star in the frame.
+    public var starProtection: Float = 0.6
+    public init() {}
+
+    /// Scale levels available. Five covers stars (1) through to the largest nebula masses (5).
+    public static let levels = 5
+
+    enum CodingKeys: String, CodingKey { case gains, starProtection }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        gains = try c.decodeIfPresent([Float].self, forKey: .gains) ?? [0, 0, 0, 0, 0]
+        starProtection = try c.decodeIfPresent(Float.self, forKey: .starProtection) ?? 0.6
+        while gains.count < MultiscaleOptions.levels { gains.append(0) }
+        if gains.count > MultiscaleOptions.levels { gains = Array(gains.prefix(MultiscaleOptions.levels)) }
+    }
+
+    public var isOff: Bool { gains.allSatisfy { $0 == 0 } }
+}
+
+public enum Multiscale {
+    /// Boost the named detail layers and add them back to the luminance, scaling RGB by the ratio.
+    public static func run(_ img: Image, _ o: MultiscaleOptions) -> Image {
+        guard !o.isOff else { return img }
+        let lum = img.luminance()
+        let (det, _) = Wavelets.decompose(lum, levels: MultiscaleOptions.levels)
+        // Star mask: where a star lives, the fine scales are held back so the boost sharpens the nebula
+        // instead of fattening every star. Built from the same detector the star tool uses.
+        var protect = [Float](repeating: 0, count: lum.planeSize)
+        if o.starProtection > 0 {
+            let (stars, bg) = StarDetector.detect(lum, sigma: 5, maxStars: 6000)
+            let noise = max(Double(bg.noise), 1e-9)
+            for st in stars {
+                guard st.peak > 4 * noise else { continue }
+                let sg = max(st.fwhm / 2.3548, 0.8)
+                let R = max(2.0, 2.2 * sg) + 2
+                let ri = Int(ceil(R))
+                for y in max(0, Int(st.y) - ri)...min(lum.height - 1, Int(st.y) + ri) {
+                    for x in max(0, Int(st.x) - ri)...min(lum.width - 1, Int(st.x) + ri) {
+                        let d = hypot(Double(x) - st.x, Double(y) - st.y)
+                        guard d < R else { continue }
+                        let v = Float(1 - d / R)
+                        let i = y * lum.width + x
+                        protect[i] = max(protect[i], v)
+                    }
+                }
+            }
+        }
+        let hold = max(0, min(1, o.starProtection))
+        // A star's light spreads over the first two or three scales; past that the layer is nebula and
+        // must be boosted freely.
+        let guardPerLevel: [Float] = [1, 0.8, 0.4, 0, 0]
+        var add = [Float](repeating: 0, count: lum.planeSize)
+        for (j, d) in det.enumerated() where j < o.gains.count && o.gains[j] != 0 {
+            let gw = j < guardPerLevel.count ? guardPerLevel[j] : 0
+            if gw == 0 {
+                for i in 0..<add.count { add[i] += d.data[i] * o.gains[j] }
+            } else {
+                let h = hold * gw
+                for i in 0..<add.count { add[i] += d.data[i] * o.gains[j] * (1 - h * protect[i]) }
+            }
+        }
+        var out = img
+        let n = img.planeSize
+        let w = lum.width
+        lum.data.withUnsafeBufferPointer { L in
+            add.withUnsafeBufferPointer { A in
+                out.data.withUnsafeMutableBufferPointer { O in
+                    parallelRows(lum.height) { y in
+                        for i in (y * w)..<((y + 1) * w) {
+                            let l = L[i]
+                            let nl = max(0, l + A[i])
+                            // Ratio, so a black sky stays black and hues survive; capped so a huge boost
+                            // cannot turn the frame into white noise.
+                            let k = l > 1e-5 ? min(3, nl / l) : 1
+                            for c in 0..<img.channels { O[c * n + i] = min(1, max(0, img.data[c * n + i] * k)) }
+                        }
+                    }
+                }
+            }
         }
         return out
     }

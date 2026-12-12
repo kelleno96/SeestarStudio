@@ -81,17 +81,21 @@ struct Inspector: View {
                 solveInfo
                 ToolCard(title: "Framing", icon: "crop", open: $open) { FramingTool(studio: studio) }
                 ToolCard(title: "Gradient removal", icon: "circle.lefthalf.striped.horizontal", open: $open, enabled: $studio.recipe.backgroundEnabled) {
-                    BackgroundTool(recipe: $studio.recipe, samples: studio.report.backgroundSamples.count)
+                    BackgroundTool(recipe: $studio.recipe, samples: studio.report.backgroundSamples.count,
+                                   degreeUsed: studio.report.backgroundDegree)
                 }
                 ToolCard(title: "Color", icon: "paintpalette", open: $open, enabled: $studio.recipe.colorEnabled) {
                     ColorTool(recipe: $studio.recipe, report: studio.report, solved: studio.solution != nil)
                 }
                 ToolCard(title: "Deconvolution", icon: "scope", open: $open, enabled: $studio.recipe.deconvEnabled) {
-                    DeconvTool(recipe: $studio.recipe)
+                    DeconvTool(recipe: $studio.recipe, psfInfo: studio.report.deconvParams)
                 }
                 ToolCard(title: "Stretch", icon: "chart.line.uptrend.xyaxis", open: $open) { StretchTool(recipe: $studio.recipe, info: studio.report.stretchParams) }
                 ToolCard(title: "Stars", icon: "sparkles", open: $open, enabled: $studio.recipe.starsEnabled) { StarsTool(recipe: $studio.recipe) }
                 ToolCard(title: "Noise reduction", icon: "aqi.medium", open: $open, enabled: $studio.recipe.denoiseEnabled) { DenoiseTool(recipe: $studio.recipe) }
+                ToolCard(title: "HDR wavelets", icon: "square.stack.3d.up", open: $open) {
+                    MultiscaleTool(recipe: $studio.recipe)
+                }
                 ToolCard(title: "Finish", icon: "slider.horizontal.3", open: $open) { FinishTool(recipe: $studio.recipe, toneInfo: studio.report.toneMapParams) }
                 Button(role: .destructive) { studio.reset() } label: { Label("Reset all edits", systemImage: "arrow.counterclockwise") }
                     .buttonStyle(.borderless).padding(.top, 4)

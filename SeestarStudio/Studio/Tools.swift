@@ -49,18 +49,26 @@ struct FramingTool: View {
 struct BackgroundTool: View {
     @Binding var recipe: EditRecipe
     var samples: Int
+    var degreeUsed: Int
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Removes light pollution, moonlight and vignetting by fitting a smooth surface to the sky between stars and nebulae.")
                 .font(.caption).foregroundStyle(Theme.muted)
             Picker("Model", selection: $recipe.background.degree) {
                 Text("Gentle").tag(1); Text("Normal").tag(2); Text("Strong").tag(3); Text("Very strong").tag(4)
-            }.pickerStyle(.segmented)
+            }.pickerStyle(.segmented).disabled(recipe.background.autoDegree)
+            Toggle("Pick the model automatically", isOn: $recipe.background.autoDegree)
+                .font(.caption)
+                .help("Cross-validates degrees 1–4 against your own sky samples. Past the point where a surface can describe the sky it starts describing the nebula, and subtracting that puts a gradient back — which is what the fixed high settings used to do.")
             Stepper("Sample grid: \(recipe.background.gridSize)", value: $recipe.background.gridSize, in: 6...32, step: 2).font(.caption)
             SliderRow(label: "Nebula protection", value: $recipe.background.tolerance, range: 0.3...3)
+                .help("How far a sample may sit from the surface before it is thrown out. Samples are also re-weighted robustly, so a few that survive cannot drag the surface.")
             Picker("Correction", selection: $recipe.background.subtract) { Text("Subtract (gradients)").tag(true); Text("Divide (vignetting)").tag(false) }
                 .pickerStyle(.radioGroup).font(.caption)
-            if samples > 0 { Text("\(samples) sky samples used").font(.caption2).foregroundStyle(Theme.faint) }
+            if samples > 0 {
+                Text("\(samples) sky samples used · degree \(degreeUsed) surface")
+                    .font(.caption2).foregroundStyle(Theme.faint)
+            }
         }
     }
 }
@@ -90,12 +98,18 @@ struct ColorTool: View {
 
 struct DeconvTool: View {
     @Binding var recipe: EditRecipe
+    var psfInfo: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Sharpens stars and fine detail by reversing the blur from the atmosphere and optics (Richardson–Lucy, PSF measured from your stars).")
                 .font(.caption).foregroundStyle(Theme.muted)
             Stepper("Iterations: \(recipe.sharpen.iterations)", value: $recipe.sharpen.iterations, in: 5...60, step: 5).font(.caption)
             SliderRow(label: "Strength", value: $recipe.sharpen.deconvStrength, range: 0...1)
+            SliderRow(label: "Sky guard", value: $recipe.sharpen.skyGuard, range: 0...1)
+                .help("How wide the band is, in σ above the sky, over which the deconvolution ramps in. Raise it if the sky picks up grain; lower it if faint detail near the background stays soft.")
+            Text("The PSF is measured from the brightest stars, not from every star in the frame — the all-star median is much narrower and leaves a ring around them.")
+                .font(.caption2).foregroundStyle(Theme.faint)
+            if let i = psfInfo { Text(i).font(.caption2.monospacedDigit()).foregroundStyle(Theme.faint) }
         }
     }
 }
@@ -141,9 +155,40 @@ struct DenoiseTool: View {
     @Binding var recipe: EditRecipe
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if DenoiseMethod.allCases.count > 1 {
+                Picker("Method", selection: $recipe.denoise.method) {
+                    ForEach(DenoiseMethod.allCases) { Text($0.rawValue).tag($0) }
+                }.labelsHidden()
+            } else {
+                Text(recipe.denoise.method.rawValue).font(.caption.weight(.medium))
+            }
+            Text("Splits the image into scale levels and thresholds the noise out of each detail layer, keeping the structure below the threshold by however much protection you ask for. PixInsight's MultiscaleNoiseReduction.")
+                .font(.caption).foregroundStyle(Theme.muted)
             SliderRow(label: "Luminance", value: $recipe.denoise.luminance, range: 0...1)
             SliderRow(label: "Color noise", value: $recipe.denoise.chrominance, range: 0...1)
             SliderRow(label: "Detail protection", value: $recipe.denoise.detailProtection, range: 0...1)
+        }
+    }
+}
+
+/// PixInsight's MultiscaleLinearTransform: one gain per scale level of the starlet decomposition.
+struct MultiscaleTool: View {
+    @Binding var recipe: EditRecipe
+    /// What each level carries, so the numbers mean something.
+    static let labels = ["Stars & resolution", "Fine structure", "Medium structure", "Broad glow", "Large masses"]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Boosts individual scale levels of the image instead of one blanket sharpen. Stars live in level 1, nebula structure in 2–3, the broad tonal masses in 4–5.")
+                .font(.caption).foregroundStyle(Theme.muted)
+            ForEach(0..<MultiscaleOptions.levels, id: \.self) { j in
+                SliderRow(label: "\(j + 1) · \(Self.labels[j])",
+                          value: Binding(get: { recipe.multiscale.gains[j] },
+                                         set: { recipe.multiscale.gains[j] = $0 }),
+                          range: -0.5...2)
+            }
+            SliderRow(label: "Star protection", value: $recipe.multiscale.starProtection, range: 0...1)
+                .help("Holds the boost back around stars, which is where an unguarded fine-scale gain bloats them.")
+            Button("Reset") { recipe.multiscale = MultiscaleOptions() }.buttonStyle(.borderless).font(.caption)
         }
     }
 }

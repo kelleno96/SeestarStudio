@@ -48,13 +48,44 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var denoiseEnabled = true
     public var denoise = DenoiseOptions()
 
+    /// Multi-scale local contrast (PixInsight's MultiscaleLinearTransform), after the tone map.
+    public var multiscale = MultiscaleOptions()
+
     public var toneMap = ToneMapOptions()
 
     public var tone = ToneOptions()
 
     public init() {}
 
-    enum Stage: Int, CaseIterable { case geometry, background, color, deconv, stretch, stars, denoise, tonemap, detail, tone }
+    /// Every field is optional on the wire, so a recipe saved by an older build still opens — a missing
+    /// key means "whatever this build considers the default", never "the whole edit is lost".
+    enum CodingKeys: String, CodingKey {
+        case rotation, flipHorizontal, crop, backgroundEnabled, background, colorEnabled, colorMode
+        case deconvEnabled, sharpen, stretch, starsEnabled, stars, denoiseEnabled, denoise
+        case multiscale, toneMap, tone
+    }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        rotation = try c.decodeIfPresent(Int.self, forKey: .rotation) ?? 0
+        flipHorizontal = try c.decodeIfPresent(Bool.self, forKey: .flipHorizontal) ?? false
+        crop = try c.decodeIfPresent(PixelRect.self, forKey: .crop)
+        backgroundEnabled = try c.decodeIfPresent(Bool.self, forKey: .backgroundEnabled) ?? true
+        background = try c.decodeIfPresent(BackgroundOptions.self, forKey: .background) ?? BackgroundOptions()
+        colorEnabled = try c.decodeIfPresent(Bool.self, forKey: .colorEnabled) ?? true
+        colorMode = try c.decodeIfPresent(ColorCalibrationMode.self, forKey: .colorMode) ?? .photometric
+        deconvEnabled = try c.decodeIfPresent(Bool.self, forKey: .deconvEnabled) ?? false
+        sharpen = try c.decodeIfPresent(SharpenOptions.self, forKey: .sharpen) ?? SharpenOptions()
+        stretch = try c.decodeIfPresent(StretchOptions.self, forKey: .stretch) ?? StretchOptions()
+        starsEnabled = try c.decodeIfPresent(Bool.self, forKey: .starsEnabled) ?? false
+        stars = try c.decodeIfPresent(StarOptions.self, forKey: .stars) ?? StarOptions()
+        denoiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .denoiseEnabled) ?? true
+        denoise = try c.decodeIfPresent(DenoiseOptions.self, forKey: .denoise) ?? DenoiseOptions()
+        multiscale = try c.decodeIfPresent(MultiscaleOptions.self, forKey: .multiscale) ?? MultiscaleOptions()
+        toneMap = try c.decodeIfPresent(ToneMapOptions.self, forKey: .toneMap) ?? ToneMapOptions()
+        tone = try c.decodeIfPresent(ToneOptions.self, forKey: .tone) ?? ToneOptions()
+    }
+
+    enum Stage: Int, CaseIterable { case geometry, background, color, deconv, stretch, stars, denoise, tonemap, multiscale, detail, tone }
 
     /// Hash of the recipe up to and including a stage (for caching).
     func key(through s: Stage) -> Int {
@@ -62,11 +93,12 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         h.combine(rotation); h.combine(flipHorizontal); h.combine(crop)
         if s.rawValue >= Stage.background.rawValue { h.combine(backgroundEnabled); if backgroundEnabled { h.combine(background) } }
         if s.rawValue >= Stage.color.rawValue { h.combine(colorEnabled); if colorEnabled { h.combine(colorMode) } }
-        if s.rawValue >= Stage.deconv.rawValue { h.combine(deconvEnabled); if deconvEnabled { h.combine(sharpen.iterations); h.combine(sharpen.psfFWHM); h.combine(sharpen.deconvStrength) } }
+        if s.rawValue >= Stage.deconv.rawValue { h.combine(deconvEnabled); if deconvEnabled { h.combine(sharpen.iterations); h.combine(sharpen.psfFWHM); h.combine(sharpen.deconvStrength); h.combine(sharpen.skyGuard) } }
         if s.rawValue >= Stage.stretch.rawValue { h.combine(stretch) }
         if s.rawValue >= Stage.stars.rawValue { h.combine(starsEnabled); if starsEnabled { h.combine(stars) } }
         if s.rawValue >= Stage.denoise.rawValue { h.combine(denoiseEnabled); if denoiseEnabled { h.combine(denoise) } }
         if s.rawValue >= Stage.tonemap.rawValue { h.combine(toneMap) }
+        if s.rawValue >= Stage.multiscale.rawValue { h.combine(multiscale) }
         if s.rawValue >= Stage.detail.rawValue { h.combine(sharpen.detail); h.combine(sharpen.structure) }
         if s.rawValue >= Stage.tone.rawValue { h.combine(tone) }
         return h.finalize()
@@ -77,8 +109,10 @@ public struct ProcessInfoReport: Sendable {
     public var colorMethod: String?
     public var colorFactors: [Float]?
     public var backgroundSamples: [BackgroundSample] = []
+    public var backgroundDegree: Int = 0
     public var stretchParams: String?
     public var toneMapParams: String?
+    public var deconvParams: String?
     public init() {}
 }
 
@@ -122,6 +156,7 @@ public final class StudioPipeline: @unchecked Sendable {
             guard r.backgroundEnabled else { return g }
             let res = BackgroundExtraction.run(g, options: r.background)
             report.backgroundSamples = res.samples
+            report.backgroundDegree = res.degree
             return res.corrected
         }
         let col = cached(.color) {
@@ -146,7 +181,12 @@ public final class StudioPipeline: @unchecked Sendable {
             guard r.deconvEnabled else { return col }
             var o = r.sharpen
             if o.psfFWHM > 0 { o.psfFWHM *= scale }
-            return Sharpen.deconvolve(col, o)
+            let out = Sharpen.deconvolve(col, o)
+            if let p = Sharpen.lastPSF {
+                report.deconvParams = String(format: "PSF %.2f × %.2f px · %.0f° from %d stars",
+                                             Double(p.sx) * 2.3548, Double(p.sy) * 2.3548, p.angle * 180 / .pi, p.stars)
+            }
+            return out
         }
         let st = cached(.stretch) { applyStretch(dc, r.stretch) }
         let stars = cached(.stars) {
@@ -164,7 +204,8 @@ public final class StudioPipeline: @unchecked Sendable {
             report.toneMapParams = rep
             return img
         }
-        let dt = cached(.detail) { Sharpen.detail(tm, r.sharpen) }
+        let ms = cached(.multiscale) { Multiscale.run(tm, r.multiscale) }
+        let dt = cached(.detail) { Sharpen.detail(ms, r.sharpen) }
         let tn = cached(.tone) { Tone.apply(dt, r.tone) }
         return orient(tn, r)
     }
