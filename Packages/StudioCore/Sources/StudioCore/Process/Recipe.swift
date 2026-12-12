@@ -217,6 +217,15 @@ public final class StudioPipeline: @unchecked Sendable {
         return orient(geometry(source, r), r)
     }
 
+    /// The image entering the stretch stage (geometry → background → colour → deconvolution), oriented
+    /// for display. The stretch tool shows its luminance histogram so you can see what the stretch
+    /// starts from. Call `render` first so the stages are cached.
+    public func stretchInput(_ r: EditRecipe) -> Image {
+        lock.lock(); defer { lock.unlock() }
+        let img = cache[.deconv]?.1 ?? cache[.color]?.1 ?? cache[.background]?.1 ?? geometry(source, r)
+        return orient(img, r)
+    }
+
     /// Only the linear stages (crop, background, colour, deconvolution) — for exporting a linear FITS.
     public func renderLinear(_ r: EditRecipe) -> Image {
         var lin = r

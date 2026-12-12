@@ -90,7 +90,7 @@ struct Inspector: View {
                 ToolCard(title: "Deconvolution", icon: "scope", open: $open, enabled: $studio.recipe.deconvEnabled) {
                     DeconvTool(recipe: $studio.recipe, psfInfo: studio.report.deconvParams)
                 }
-                ToolCard(title: "Stretch", icon: "chart.line.uptrend.xyaxis", open: $open) { StretchTool(recipe: $studio.recipe, info: studio.report.stretchParams) }
+                ToolCard(title: "Stretch", icon: "chart.line.uptrend.xyaxis", open: $open) { StretchTool(recipe: $studio.recipe, info: studio.report.stretchParams, histogram: studio.stretchHistogram) }
                 ToolCard(title: "Stars", icon: "sparkles", open: $open, enabled: $studio.recipe.starsEnabled) { StarsTool(recipe: $studio.recipe) }
                 ToolCard(title: "Noise reduction", icon: "aqi.medium", open: $open, enabled: $studio.recipe.denoiseEnabled) { DenoiseTool(recipe: $studio.recipe) }
                 ToolCard(title: "HDR wavelets", icon: "square.stack.3d.up", open: $open) {

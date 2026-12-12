@@ -117,8 +117,18 @@ struct DeconvTool: View {
 struct StretchTool: View {
     @Binding var recipe: EditRecipe
     var info: String?
+    /// Luminance of the image entering the stretch stage (linear data, before any stretch).
+    var histogram: [[Int]] = []
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            // High up and in its own frame, deliberately separate from the adjustable tone curve below.
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Luminance before stretch").font(.caption.weight(.semibold))
+                HistogramView(hist: histogram)
+                    .frame(height: 70)
+                    .padding(4)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.35)))
+            }
             Picker("", selection: $recipe.stretch.mode) { ForEach(StretchMode.allCases) { Text($0.rawValue).tag($0) } }.labelsHidden()
             SliderRow(label: "Sky brightness", value: $recipe.stretch.targetBackground, range: 0.05...0.4)
             switch recipe.stretch.mode {

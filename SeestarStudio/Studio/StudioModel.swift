@@ -24,6 +24,8 @@ final class StudioModel {
     private var beforeGeometryKey = -1   // geometry hash the `before` layer was rendered with
     var rendering = false
     var histogram: [[Int]] = []
+    /// Luminance histogram of the image entering the stretch stage, shown in the stretch tool.
+    var stretchHistogram: [[Int]] = []
     var report = ProcessInfoReport()
     var solution: PlateSolution?
     var solving = false
@@ -101,12 +103,14 @@ final class StudioModel {
             let out = p.render(r)
             let cg = ImageExport.cgImage(out)
             let hist = Tone.histogram(out, bins: 128)
+            let stretchHist = Tone.histogram(p.stretchInput(r).luminance(), bins: 256)
             // Rebuild the compare "before" layer only when its geometry (crop/flip/rotation) changes.
             let gk = Self.geometryKey(r)
             let beforeCG = gk == bkey ? nil : ImageExport.cgImage(Stretch.auto(p.geometryRender(r)))
             await MainActor.run {
                 self.rendered = cg
                 self.histogram = hist
+                self.stretchHistogram = stretchHist
                 self.report = p.report
                 if let beforeCG { self.before = beforeCG; self.beforeGeometryKey = gk }
                 self.rendering = false
