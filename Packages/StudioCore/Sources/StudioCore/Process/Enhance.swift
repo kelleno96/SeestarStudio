@@ -592,54 +592,149 @@ public struct StarOptions: Codable, Hashable, Sendable {
 }
 
 public enum StarTools {
-    /// Split a (stretched) image into starless and stars layers using star detection + harmonic inpainting.
+    /// Split a (stretched) image into starless and stars layers using star detection + harmonic
+    /// inpainting.
+    ///
+    /// What changed and why: the old fill replaced each star's disc with the ring *median* — a
+    /// constant — and then ran a short relaxation. A constant fill flattens any nebula gradient that
+    /// crosses the mask: the starless layer keeps a flat patch where structure ran under the star,
+    /// and the erased structure reappears in the stars layer as a negative halo. The fill now starts
+    /// from a least-squares *plane* fitted to a wide ring around the mask, so the local sky gradient
+    /// survives the inpainting, and relaxes with enough Gauss–Seidel sweeps to reach the boundary on
+    /// large masks (the old cap of 80 sweeps left big stars unconverged). Saturated stars also get a
+    /// wider mask: a clipped core spreads light further than the moment-based size assumes, and an
+    /// undersized mask there is what leaves rings around the brightest stars.
     public static func separate(_ img: Image, growth: Float = 1) -> (starless: Image, stars: Image) {
         let lum = img.luminance()
         let (stars, bg) = StarDetector.detect(lum, sigma: 5, maxStars: 6000)
         var starless = img
-        let w = img.width, h = img.height, n = img.planeSize
         var rng = SystemRandomNumberGenerator()
         // Small stars first so big ones use already-cleaned surroundings.
         let sorted = stars.sorted { $0.flux < $1.flux }
         for s in sorted {
-            let snr = max(1, Double(s.peak) / Double(bg.noise))
-            let r = min(60, max(2.5, (s.fwhm * 0.9 + 1.4 * log2(snr)) * Double(growth)))
-            let ri = Int(ceil(r)) + 2
-            let cx = Int(s.x.rounded()), cy = Int(s.y.rounded())
-            let x0 = max(1, cx - ri), x1 = min(w - 2, cx + ri), y0 = max(1, cy - ri), y1 = min(h - 2, cy + ri)
-            if x1 <= x0 || y1 <= y0 { continue }
-            let bw = x1 - x0 + 1, bh = y1 - y0 + 1
-            var inside = [Bool](repeating: false, count: bw * bh)
-            var ring = [[Float]](repeating: [], count: img.channels)
-            for y in y0...y1 { for x in x0...x1 {
-                let d = hypot(Double(x) - s.x, Double(y) - s.y)
-                if d <= r { inside[(y - y0) * bw + (x - x0)] = true }
-                else if d <= r + 2 { for c in 0..<img.channels { ring[c].append(starless.data[c * n + y * w + x]) } }
-            } }
-            guard ring[0].count >= 6 else { continue }
-            for c in 0..<img.channels {
-                let (rm, rs) = Stats.medianSigma(ring[c])
-                // Initialise with the ring median, then relax (Laplace) with the border fixed.
-                for y in y0...y1 { for x in x0...x1 where inside[(y - y0) * bw + (x - x0)] { starless.data[c * n + y * w + x] = rm } }
-                let iters = min(80, Int(r * 3))
-                for _ in 0..<iters {
-                    for y in y0...y1 { for x in x0...x1 where inside[(y - y0) * bw + (x - x0)] {
-                        let i = c * n + y * w + x
-                        starless.data[i] = 0.25 * (starless.data[i - 1] + starless.data[i + 1] + starless.data[i - w] + starless.data[i + w])
-                    } }
-                }
-                // Restore grain so filled areas don't look smeared.
-                if rs > 0 {
-                    for y in y0...y1 { for x in x0...x1 where inside[(y - y0) * bw + (x - x0)] {
-                        let g = Float.random(in: -1...1, using: &rng) + Float.random(in: -1...1, using: &rng)
-                        starless.data[c * n + y * w + x] += g * rs * 0.5
-                    } }
-                }
-            }
+            let r = maskRadius(s, noise: bg.noise, growth: growth)
+            fillDisk(&starless, star: s, radius: r, rng: &rng)
         }
         var starsLayer = img
         for i in 0..<starsLayer.data.count { starsLayer.data[i] = max(0, img.data[i] - starless.data[i]) }
         return (starless, starsLayer)
+    }
+
+    /// The mask radius for one star: its PSF size plus enough reach for the faint outer wings the
+    /// detector's peak implies, scaled by the user's mask size. Saturated stars get a generous extra
+    /// margin — a clipped core spreads light the moment-based size underestimates.
+    static func maskRadius(_ s: Star, noise: Float, growth: Float) -> Double {
+        let snr = max(1.0, Double(s.peak) / Double(max(noise, 1e-9)))
+        var r = (s.fwhm * 0.9 + 1.4 * log2(snr)) * Double(max(0.1, growth))
+        if s.saturated { r = max(r * 1.6, r + 8) }
+        return min(s.saturated ? 100.0 : 60.0, max(2.5, r))
+    }
+
+    /// Replace the pixels under one star's mask with the harmonic inpainting of the surrounding sky,
+    /// initialised from a plane fit so gradients survive, then restore grain matched to the
+    /// surrounding sky so the filled area does not look smeared.
+    static func fillDisk(_ img: inout Image, star: Star, radius: Double, rng: inout some RandomNumberGenerator) {
+        let w = img.width, h = img.height, n = img.planeSize
+        let ri = Int(ceil(radius)) + 5
+        let cx = Int(star.x.rounded()), cy = Int(star.y.rounded())
+        let x0 = max(1, cx - ri), x1 = min(w - 2, cx + ri), y0 = max(1, cy - ri), y1 = min(h - 2, cy + ri)
+        if x1 <= x0 || y1 <= y0 { return }
+        let bw = x1 - x0 + 1, bh = y1 - y0 + 1
+        var inside = [Bool](repeating: false, count: bw * bh)
+        // Ring: the annulus (radius, radius + 4]. Far enough from the mask edge that a well-sized
+        // mask leaves it star-free, wide enough to fit a plane across.
+        var ringPts = [(Int, Int)]()
+        ringPts.reserveCapacity(bw * bh / 8)
+        for y in 0..<bh { for x in 0..<bw {
+            let d = hypot(Double(x0 + x) - star.x, Double(y0 + y) - star.y)
+            if d <= radius { inside[y * bw + x] = true }
+            else if d <= radius + 4 { ringPts.append((x0 + x, y0 + y)) }
+        } }
+        guard ringPts.count >= 8 else { return }
+        for c in 0..<img.channels {
+            let base = c * n
+            var ringVals = [Float](repeating: 0, count: ringPts.count)
+            for k in 0..<ringPts.count { ringVals[k] = img.data[base + ringPts[k].1 * w + ringPts[k].0] }
+            let rm = Stats.median(ringVals)
+            // Robust plane fit through the ring: the wings of a bright star (or a neighbour's)
+            // can touch the ring, and a plain least-squares plane tilts towards even a few bright
+            // pixels. Fit, clip the outliers by sigma, refit.
+            var keep = [Bool](repeating: true, count: ringVals.count)
+            var (a0, a1, a2) = planeFit(ringPts, ringVals, keep: nil, fallback: rm)
+            for _ in 0..<2 {
+                var resid = [Double](repeating: 0, count: ringVals.count)
+                var idx = [Int]()
+                for k in 0..<ringVals.count where keep[k] {
+                    let fit = Double(a0) + Double(a1) * Double(ringPts[k].0) + Double(a2) * Double(ringPts[k].1)
+                    resid[k] = Double(ringVals[k]) - fit
+                    idx.append(k)
+                }
+                guard idx.count >= 8 else { break }
+                let dev = idx.map { abs(Float(resid[$0])) }
+                let sigma = max(Stats.medianSigma(dev).sigma, 1e-6)
+                var any = false
+                for k in idx where abs(Float(resid[k])) > 2.5 * sigma { keep[k] = false; any = true }
+                guard any else { break }
+                (a0, a1, a2) = planeFit(ringPts, ringVals, keep: keep, fallback: rm)
+            }
+            // Grain level from the plane residuals of the kept ring pixels, not from the raw ring
+            // values: on a steep sky gradient the raw spread is the gradient itself, and matching
+            // grain to it would sprinkle visible noise over the fill. Residuals are what is left
+            // after the sky model — the noise the fill has to reproduce.
+            var resid2 = [Float]()
+            resid2.reserveCapacity(ringVals.count)
+            for k in 0..<ringVals.count where keep[k] {
+                let fit = a0 + a1 * Float(ringPts[k].0) + a2 * Float(ringPts[k].1)
+                resid2.append(ringVals[k] - fit)
+            }
+            let rs = resid2.count >= 8 ? Stats.medianSigma(resid2).sigma : 0
+            for y in 0..<bh { for x in 0..<bw where inside[y * bw + x] {
+                img.data[base + (y0 + y) * w + x0 + x] = a0 + a1 * Float(x0 + x) + a2 * Float(y0 + y)
+            } }
+            // Gauss–Seidel with the ring fixed: converges to the harmonic solution. From a plane
+            // start the residual is smooth and small, so a few dozen sweeps per radius is enough;
+            // the cap keeps huge masks bounded.
+            let iters = min(400, max(48, Int(radius * 4)))
+            for _ in 0..<iters {
+                for y in y0...y1 { for x in x0...x1 where inside[(y - y0) * bw + (x - x0)] {
+                    let i = base + y * w + x
+                    img.data[i] = 0.25 * (img.data[i - 1] + img.data[i + 1] + img.data[i - w] + img.data[i + w])
+                } }
+            }
+            // Restore grain so filled areas don't look smeared.
+            if rs > 0 {
+                for y in y0...y1 { for x in x0...x1 where inside[(y - y0) * bw + (x - x0)] {
+                    let g = Float.random(in: -1...1, using: &rng) + Float.random(in: -1...1, using: &rng)
+                    img.data[base + y * w + x] += g * rs * 0.5
+                } }
+            }
+        }
+    }
+
+    /// Least-squares plane `a0 + a1·x + a2·y` through scattered samples, optionally restricted to
+    /// the points where `keep` is true. Falls back to a constant (`fallback`) when the points do
+    /// not span the plane (degenerate normal equations).
+    static func planeFit(_ pts: [(Int, Int)], _ vals: [Float], keep: [Bool]?, fallback: Float) -> (Float, Float, Float) {
+        var n = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0
+        var sv = 0.0, sxv = 0.0, syv = 0.0
+        for k in 0..<pts.count {
+            if let keep, !keep[k] { continue }
+            let x = Double(pts[k].0), y = Double(pts[k].1), v = Double(vals[k])
+            n += 1; sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y
+            sv += v; sxv += x * v; syv += y * v
+        }
+        guard n > 0 else { return (fallback, 0, 0) }
+        // Solve the 3×3 normal-equation system by Cramer's rule:
+        //   [ n  sx  sy ] [a0]   [sv ]
+        //   [ sx sxx sxy] [a1] = [sxv]
+        //   [ sy sxy syy] [a2]   [syv]
+        let det = n * (sxx * syy - sxy * sxy) - sx * (sx * syy - sy * sxy) + sy * (sx * sxy - sxx * sy)
+        guard abs(det) > 1e-12 else { return (fallback, 0, 0) }
+        let a0 = (sv * (sxx * syy - sxy * sxy) - sx * (sxv * syy - sxy * syv) + sy * (sxv * sxy - sxx * syv)) / det
+        let a1 = (n * (sxv * syy - sxy * syv) - sv * (sx * syy - sy * sxy) + sy * (sx * syv - sxv * sy)) / det
+        let a2 = (n * (sxx * syv - sxv * sxy) - sx * (sx * syv - sxv * sy) + sv * (sx * sxy - sxx * sy)) / det
+        guard a0.isFinite, a1.isFinite, a2.isFinite else { return (fallback, 0, 0) }
+        return (Float(a0), Float(a1), Float(a2))
     }
 
     /// Min-filter (erosion) used for star reduction.
