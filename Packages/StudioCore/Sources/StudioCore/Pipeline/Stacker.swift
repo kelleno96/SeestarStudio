@@ -125,9 +125,13 @@ public final class Stacker: @unchecked Sendable {
         return d
     }
 
-    /// Load + calibrate + debayer one frame.
-    func prepare(_ f: StackFrame) throws -> (rgb: Image, header: FITSHeader, cfa: Image, dark: DarkInfo?, darkScale: Float) {
+    /// Load + calibrate + debayer one frame. `clip` is the saturation mask derived from the raw sensor
+    /// data (nil unless saturation-aware combine is on): FITS.read puts a clipped uint16 at exactly
+    /// 1.0, and calibration shifts clipped values down by the dark level, so it is measured before
+    /// calibration rather than from the calibrated frame or a header keyword.
+    func prepare(_ f: StackFrame) throws -> (rgb: Image, header: FITSHeader, cfa: Image, dark: DarkInfo?, darkScale: Float, clip: ClipMask?) {
         let (raw, h) = try FITS.read(f.url)
+        let clip = settings.integration.excludeClipped ? ClipMask.derive(from: raw) : nil
         let pattern = BayerPattern(h.bayerPattern ?? "GRBG")
         var darkInfo: DarkInfo? = nil
         var md: MasterDark? = nil
@@ -141,12 +145,12 @@ public final class Stacker: @unchecked Sendable {
             darkInfo = d; md = masterDark(d)
         }
         if raw.channels == 3 {   // already colour (rare: Seestar stacks)
-            return (raw, h, raw, nil, 0)
+            return (raw, h, raw, nil, 0, clip)
         }
         let (cal, k) = Calibrator.calibrate(raw, lightTemperature: h.temperature ?? 20, dark: md, pattern: pattern,
                                             options: settings.calibration)
         let rgb = GPU.shared.debayer(cal, pattern: h.bayerPattern ?? "GRBG")
-        return (rgb, h, cal, darkInfo, k)
+        return (rgb, h, cal, darkInfo, k, clip)
     }
 
     public func run(_ frames: [StackFrame]) throws -> StackResult {
@@ -170,7 +174,7 @@ public final class Stacker: @unchecked Sendable {
                                       registrationRMS: nil, photometricScale: nil, weight: nil, accepted: true, reason: nil)
                 if settings.excluded.contains(rep.name) { rep.accepted = false; rep.reason = "Excluded by you" }
                 do {
-                    let (rgb, h, _, dk, k) = try prepare(f)
+                    let (rgb, h, _, dk, k, _) = try prepare(f)
                     rep.date = h.dateObs; rep.exposure = h.exposure ?? 0; rep.temperature = h.temperature ?? 0
                     rep.dark = dk?.url.lastPathComponent; rep.darkScale = dk == nil ? nil : k
                     let lum = rgb.luminance()
@@ -315,13 +319,25 @@ public final class Stacker: @unchecked Sendable {
                 if cancel.isCancelled || thrown != nil { return }
                 let i = accepted[k]
                 do {
-                    let (rgb, _, _, _, _) = try prepare(frames[i])
+                    let (rgb, _, _, _, _, clip) = try prepare(frames[i])
                     let inv = reps[i].transform!.inverse
                     let warped = GPU.shared.warpLanczos(rgb, inverse: inv, outWidth: W, outHeight: H)
+                    // Carry the saturation mask through the same registration transform, one plane at a
+                    // time to keep the transient buffers small: a warped sample ≥ 0.5 means the pixel
+                    // landed on clipped sensor data.
+                    var mask: ClipMask? = nil
+                    if let clip {
+                        var m = ClipMask(width: W, height: H, channels: clip.channels)
+                        for c in 0..<clip.channels {
+                            let wm = GPU.shared.warpLanczos(clip.planeImage(c), inverse: inv, outWidth: W, outHeight: H)
+                            for i in 0..<(W * H) where wm.data[i] >= 0.5 { m.set(channel: c, pixel: i) }
+                        }
+                        mask = m
+                    }
                     let cf = try CachedFrame.write(warped, to: cacheDir.appendingPathComponent("f\(i).f16"))
                     let a = analyses[i]!
                     let s = reps[i].photometricScale ?? 1
-                    let inp = NormalizedInput(frame: cf, offset: a.background, scale: s, target: refBg, weight: reps[i].weight ?? 1)
+                    let inp = NormalizedInput(frame: cf, offset: a.background, scale: s, target: refBg, weight: reps[i].weight ?? 1, clip: mask)
                     let small = warped.resized(width: pw, height: ph)
                     lock.lock()
                     cached[i] = cf; norms[i] = inp
@@ -346,7 +362,7 @@ public final class Stacker: @unchecked Sendable {
         // ---------------------------------------------------------------- 5. integrate
         let inputs = accepted.compactMap { norms[$0] }
         let integ = try Integrator.integrate(inputs, options: settings.integration, cancel: cancel) { f in
-            self.progress(StackProgress(phase: .integrating, fraction: f, message: "Combining \(inputs.count) frames with outlier rejection", preview: nil, reports: nil))
+            self.progress(StackProgress(phase: .integrating, fraction: f, message: self.settings.integration.excludeClipped ? "Combining \(inputs.count) frames, taking clipped pixels from unsaturated exposures" : "Combining \(inputs.count) frames with outlier rejection", preview: nil, reports: nil))
         }
         var image = integ.image
         var rejection = integ.rejectedHigh
@@ -387,6 +403,9 @@ public final class Stacker: @unchecked Sendable {
         header.setString("CREATOR", "SeestarStudio", comment: "Stacking software")
         header.setString("REFFRAME", reps[refIdx].name, comment: "Registration reference")
         if settings.drizzle > 1 { header.set("DRIZZLE", settings.drizzle, comment: "Bayer drizzle scale") }
+        if settings.integration.excludeClipped {
+            header.set("SATFIX", integ.rescuedPixels, comment: "Pixels combined from unsaturated exposures")
+        }
         if let c = crop { header.set("CROPX", c.x); header.set("CROPY", c.y) }
         header.setString("IMAGETYP", "Master Light")
 

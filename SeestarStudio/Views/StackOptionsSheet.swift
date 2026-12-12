@@ -209,6 +209,14 @@ struct StackOptionsSheet: View {
                 Toggle("Weight frames by noise (cleaner frames count more)", isOn: $settings.weighting)
             }
             GridRow {
+                Text("Saturation")
+                VStack(alignment: .leading) {
+                    Toggle("Saturation-aware combine (saturated pixels come from exposures that aren't clipped there)", isOn: $settings.integration.excludeClipped)
+                    Text("When a target has both short and long subs, bright cores are taken from the short frames while the long frames still carry the faint nebulosity. Weights and outlier rejection are unchanged, so the longest clean exposure still wins wherever it isn't saturated.")
+                        .font(.caption2).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            GridRow {
                 Text("Calibration")
                 VStack(alignment: .leading) {
                     Toggle("Subtract master darks", isOn: $settings.calibration.useDarks)

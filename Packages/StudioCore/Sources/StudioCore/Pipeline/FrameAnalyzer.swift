@@ -16,7 +16,7 @@ public enum FrameAnalyzer {
                 var rep = FrameReport(name: f.url.lastPathComponent, url: f.url, date: nil, exposure: 0, temperature: 0, metrics: nil,
                                       dark: nil, darkScale: nil, transform: nil, rotation: nil, registrationRMS: nil,
                                       photometricScale: nil, weight: nil, accepted: true, reason: nil)
-                if let (rgb, h, _, dk, k) = try? st.prepare(f) {
+                if let (rgb, h, _, dk, k, _) = try? st.prepare(f) {
                     rep.date = h.dateObs; rep.exposure = h.exposure ?? 0; rep.temperature = h.temperature ?? 0
                     rep.dark = dk?.url.lastPathComponent; rep.darkScale = k
                     let (stars, bg) = StarDetector.detect(rgb.luminance(), maxStars: 1500)

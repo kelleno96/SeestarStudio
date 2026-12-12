@@ -5,7 +5,7 @@ public enum Drizzle {
     /// so no interpolation (debayering) is needed. Outliers are rejected against the regular stack.
     public static func bayerDrizzle(frames: [StackFrame], transforms: [Affine], normalization: [NormalizedInput],
                                     reference: Image, scale S: Int, pixfrac: Double,
-                                    prepare: (StackFrame) throws -> (rgb: Image, header: FITSHeader, cfa: Image, dark: DarkInfo?, darkScale: Float),
+                                    prepare: (StackFrame) throws -> (rgb: Image, header: FITSHeader, cfa: Image, dark: DarkInfo?, darkScale: Float, clip: ClipMask?),
                                     cancel: CancelToken, progress: (Double) -> Void) throws -> Image {
         let W = reference.width * S, H = reference.height * S, n = W * H
         var sum = [Float](repeating: 0, count: n * 3), wsum = [Float](repeating: 0, count: n * 3)

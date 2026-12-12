@@ -13,7 +13,79 @@ public struct IntegrationOptions: Codable, Hashable, Sendable {
     public var rejection: RejectionMethod = .auto
     public var kappaLow: Float = 4
     public var kappaHigh: Float = 3
+    /// Saturation-aware combine: a frame that carries a clip mask does not contribute its clipped
+    /// (saturated) pixels; the frames still contributing keep the existing weights and outlier
+    /// rejection, so among unsaturated values the longest clean exposure naturally carries the most
+    /// weight. Where every frame is clipped at a pixel, today's behaviour is kept. Defaults to off,
+    /// so stacks without clip masks are bit-for-bit unchanged.
+    public var excludeClipped: Bool = false
     public init() {}
+
+    // Tolerant decode: settings.json written before this option existed must still load.
+    private enum CodingKeys: String, CodingKey { case rejection, kappaLow, kappaHigh, excludeClipped }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rejection = try c.decodeIfPresent(RejectionMethod.self, forKey: .rejection) ?? .auto
+        kappaLow = try c.decodeIfPresent(Float.self, forKey: .kappaLow) ?? 4
+        kappaHigh = try c.decodeIfPresent(Float.self, forKey: .kappaHigh) ?? 3
+        excludeClipped = try c.decodeIfPresent(Bool.self, forKey: .excludeClipped) ?? false
+    }
+}
+
+/// Per-pixel, per-channel saturation mask for one frame, packed one bit per pixel-channel
+/// (plane-major: channel, then row, then column). Bit-packed so masks for many input frames stay
+/// far inside the integrator's staging budget: ~3 MB per 24 MP RGB frame, not 75.
+public struct ClipMask: Sendable {
+    public let width: Int, height: Int, channels: Int
+    var bits: [UInt8]
+
+    /// FITS.read scales integer data to 0…1 and uint16's maximum lands at exactly 1.0; float frames are
+    /// kept as-is and real data still tops out at 1.0. A clipped pixel therefore sits at the top of that
+    /// range: anything within 1e-3 of full scale counts as clipped, which covers float files that rounded
+    /// just below maximum without touching anything a linear stack could legitimately hold.
+    public static let clipThreshold: Float = 0.999
+
+    public init(width: Int, height: Int, channels: Int) {
+        self.width = width; self.height = height; self.channels = channels
+        bits = [UInt8](repeating: 0, count: (width * height * channels + 7) / 8)
+    }
+
+    /// Derive from the frame data itself rather than a header keyword: every sample at or above
+    /// `threshold` (default: the top of the normalised range) is clipped. Kept per channel — one
+    /// channel can clip while another does not.
+    public static func derive(from img: Image, threshold: Float = clipThreshold) -> ClipMask {
+        var m = ClipMask(width: img.width, height: img.height, channels: img.channels)
+        img.data.withUnsafeBufferPointer { s in
+            m.bits.withUnsafeMutableBufferPointer { b in
+                for i in 0..<s.count where s[i] >= threshold { b[i >> 3] |= UInt8(1) << UInt8(i & 7) }
+            }
+        }
+        return m
+    }
+
+    /// Build from an already-warped mask image (Lanczos output): samples ≥ 0.5 are clipped.
+    public static func thresholded(_ img: Image) -> ClipMask { derive(from: img, threshold: 0.5) }
+
+    /// `i` is a plane-local pixel index (y·width + x).
+    @inline(__always) public func isSet(channel c: Int, pixel i: Int) -> Bool {
+        let idx = c * width * height + i
+        return (bits[idx >> 3] >> UInt8(idx & 7)) & 1 != 0
+    }
+
+    @inline(__always) mutating func set(channel c: Int, pixel i: Int) {
+        let idx = c * width * height + i
+        bits[idx >> 3] |= UInt8(1) << UInt8(idx & 7)
+    }
+
+    /// Plane `c` as a 0/1 image, for warping through the registration transform.
+    public func planeImage(_ c: Int) -> Image {
+        let n = width * height, base = c * n
+        var d = [Float](repeating: 0, count: n)
+        bits.withUnsafeBufferPointer { b in
+            for i in 0..<n { d[i] = (b[(base + i) >> 3] >> UInt8((base + i) & 7)) & 1 != 0 ? 1 : 0 }
+        }
+        return Image(width: width, height: height, channels: 1, data: d)
+    }
 }
 
 public struct NormalizedInput: Sendable {
@@ -22,6 +94,8 @@ public struct NormalizedInput: Sendable {
     public var scale: Float
     public var target: [Float]
     public var weight: Float
+    /// Per-pixel, per-channel saturation mask derived from the raw frame data (nil = no clip info).
+    public var clip: ClipMask? = nil
 }
 
 public struct IntegrationResult: Sendable {
@@ -29,6 +103,10 @@ public struct IntegrationResult: Sendable {
     public var rejectedHigh: Image   // fraction of frames rejected high per pixel (luminance, 1 channel)
     public var rejectedLow: Image
     public var coverage: Image       // number of frames contributing per pixel (1 channel)
+    /// Pixels where a clipped frame's value was actually excluded because at least one unsaturated
+    /// frame still contributed — pixels whose saturated core the combine rescued from clipped data.
+    /// Zero unless `IntegrationOptions.excludeClipped` is on and clip masks are present.
+    public var rescuedPixels: Int = 0
 }
 
 public enum Integrator {
@@ -47,6 +125,12 @@ public enum Integrator {
         var out = [Float](repeating: 0, count: w * h * ch)
         var rejHi = [Float](repeating: 0, count: w * h), rejLo = [Float](repeating: 0, count: w * h)
         var cover = [Float](repeating: 0, count: w * h)
+        var rescued = 0
+        let useClip = options.excludeClipped
+        // Only masks matching the frame geometry can be trusted.
+        let clips: [ClipMask?] = useClip
+            ? inputs.map { inp in guard let cm = inp.clip, cm.width == w, cm.height == h else { return nil }; return cm }
+            : []
         // Each band task stages a full n×band×width Float stack, so with many input frames the old
         // fixed 32-row bands at full core concurrency could reserve gigabytes. Shrink the bands and
         // cap concurrency so the staging buffers stay inside a fixed budget whatever the frame count.
@@ -76,6 +160,7 @@ public enum Integrator {
                                 defer { stack.deallocate() }
                                 var vals = [Float](repeating: 0, count: n), wts = [Float](repeating: 0, count: n)
                                 var scratch = [Float](repeating: 0, count: n)
+                                var bandHit = useClip ? [Bool](repeating: false, count: m) : nil
                                 for c in 0..<ch {
                                     for (k, inp) in inputs.enumerated() {
                                         let dst = stack + k * m
@@ -84,19 +169,42 @@ public enum Integrator {
                                         for i in 0..<m { dst[i] = (dst[i] - off) * sc + tg }
                                     }
                                     for i in 0..<m {
-                                        var cnt = 0
-                                        for k in 0..<n {
-                                            let v = stack[k * m + i]
-                                            if v.isFinite { vals[cnt] = v; wts[cnt] = inputs[k].weight; cnt += 1 }
-                                        }
                                         let gi = (y0 * w) + i
+                                        var cnt = 0, dropped = 0
+                                        if useClip {
+                                            for k in 0..<n {
+                                                let v = stack[k * m + i]
+                                                if let cm = clips[k], cm.isSet(channel: c, pixel: gi) { dropped += 1; continue }
+                                                if v.isFinite { vals[cnt] = v; wts[cnt] = inputs[k].weight; cnt += 1 }
+                                            }
+                                            if cnt == 0 && dropped > 0 {
+                                                // Every frame is clipped here: keep today's behaviour rather
+                                                // than dropping the pixel or inventing a value.
+                                                dropped = 0; cnt = 0
+                                                for k in 0..<n {
+                                                    let v = stack[k * m + i]
+                                                    if v.isFinite { vals[cnt] = v; wts[cnt] = inputs[k].weight; cnt += 1 }
+                                                }
+                                            }
+                                        } else {
+                                            for k in 0..<n {
+                                                let v = stack[k * m + i]
+                                                if v.isFinite { vals[cnt] = v; wts[cnt] = inputs[k].weight; cnt += 1 }
+                                            }
+                                        }
                                         if cnt == 0 { O[c * w * h + gi] = .nan; continue }
+                                        if dropped > 0 { bandHit![i] = true }
                                         let (val, hi, lo) = combine(&vals, &wts, &scratch, cnt, method, options)
                                         O[c * w * h + gi] = val
                                         if c == 0 { CV[gi] = Float(cnt) }
                                         RH[gi] += Float(hi) / Float(cnt) / Float(ch)
                                         RL[gi] += Float(lo) / Float(cnt) / Float(ch)
                                     }
+                                }
+                                if useClip {
+                                    var r = 0
+                                    for hit in bandHit! where hit { r += 1 }
+                                    lock.lock(); rescued += r; lock.unlock()
                                 }
                                 lock.lock(); done += 1; let f = Double(done) / Double(bands); lock.unlock()
                                 progress?(f)
@@ -111,7 +219,8 @@ public enum Integrator {
         return IntegrationResult(image: Image(width: w, height: h, channels: ch, data: out),
                                  rejectedHigh: Image(width: w, height: h, channels: 1, data: rejHi),
                                  rejectedLow: Image(width: w, height: h, channels: 1, data: rejLo),
-                                 coverage: Image(width: w, height: h, channels: 1, data: cover))
+                                 coverage: Image(width: w, height: h, channels: 1, data: cover),
+                                 rescuedPixels: rescued)
     }
 
     /// Combine one pixel stack. Returns (value, rejectedHigh, rejectedLow).
