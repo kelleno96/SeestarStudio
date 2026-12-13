@@ -24,6 +24,46 @@ public struct CombineOptions: Codable, Hashable, Sendable {
     public init() {}
 }
 
+/// Put one master onto another master's pixel grid. Shared by the IR-cut + LP combine and by the
+/// night-wise stack, which has to line every night's own master up with the base night's.
+public enum StackAlignment {
+    public struct Result: Sendable {
+        public var map: Affine          // base pixel → overlay pixel
+        public var scale: Float         // photometric ratio base ÷ overlay, from matched unsaturated stars
+        public var how: String
+    }
+
+    /// 1) Star matching (sub-pixel), 2) fall back to the two plate solutions. `scale` follows the same
+    /// convention as the integration path's `photometricScale`: multiply the overlay by it to bring its
+    /// brightness onto the base's.
+    public static func ontoBase(base: Image, baseHeader: FITSHeader, overlay: Image, overlayHeader: FITSHeader) -> Result? {
+        var map: Affine? = nil          // base pixel → overlay pixel
+        var how = ""
+        var scale: Float = 1
+        let bs = StarDetector.detect(base.luminance(), sigma: 6, maxStars: 1200).stars
+        let os = StarDetector.detect(overlay.luminance(), sigma: 6, maxStars: 1200).stars
+        if let m = StarMatcher.match(from: bs.map { ($0.x, $0.y) }, to: os.map { ($0.x, $0.y) }, maxStars: 80,
+                                     tolerance: 0.008, inlierRadius: 3, scaleRange: 0.3...3.5), m.inliers >= 12 {
+            map = m.transform
+            how = String(format: "Aligned on %d stars (%.2f px RMS, rotation %.1f°)", m.inliers, m.rms, m.transform.rotationDegrees)
+            var ratios = [Float]()
+            for (fi, ti) in m.pairs where !bs[fi].saturated && !os[ti].saturated && os[ti].flux > 0 {
+                ratios.append(Float(bs[fi].flux / os[ti].flux))
+            }
+            if ratios.count >= 5 { scale = Stats.median(ratios) }
+        } else if let wb = WCS(header: baseHeader), let wo = WCS(header: overlayHeader) {
+            var src = [(Double, Double)](), dst = [(Double, Double)]()
+            for fy in stride(from: 0.1, through: 0.9, by: 0.2) { for fx in stride(from: 0.1, through: 0.9, by: 0.2) {
+                let x = fx * Double(base.width), y = fy * Double(base.height)
+                if let p = wo.skyToPixel(wb.pixelToSky(x, y)) { src.append((x, y)); dst.append(p) }
+            } }
+            if let t = StarMatcher.fitAffine(src, dst) { map = t; how = "Aligned using the plate solutions" }
+        }
+        guard let map else { return nil }
+        return Result(map: map, scale: scale, how: how)
+    }
+}
+
 public enum CombineError: Error, LocalizedError {
     case notColour, alignmentFailed
     public var errorDescription: String? {
@@ -55,24 +95,10 @@ public final class StackCombiner: @unchecked Sendable {
         let baseFlat = BackgroundExtraction.run(b.0, options: bo).corrected
         let ovFlat = BackgroundExtraction.run(o.0, options: bo).corrected
 
-        // 1) Star matching (sub-pixel), 2) fall back to the two plate solutions.
-        var map: Affine? = nil          // base pixel → overlay pixel
-        var how = ""
-        let bs = StarDetector.detect(baseFlat.luminance(), sigma: 6, maxStars: 1200).stars
-        let os = StarDetector.detect(ovFlat.luminance(), sigma: 6, maxStars: 1200).stars
-        if let m = StarMatcher.match(from: bs.map { ($0.x, $0.y) }, to: os.map { ($0.x, $0.y) }, maxStars: 80,
-                                     tolerance: 0.008, inlierRadius: 3, scaleRange: 0.3...3.5), m.inliers >= 12 {
-            map = m.transform
-            how = String(format: "Aligned on %d stars (%.2f px RMS, rotation %.1f°)", m.inliers, m.rms, m.transform.rotationDegrees)
-        } else if let wb = WCS(header: b.1), let wo = WCS(header: o.1) {
-            var src = [(Double, Double)](), dst = [(Double, Double)]()
-            for fy in stride(from: 0.1, through: 0.9, by: 0.2) { for fx in stride(from: 0.1, through: 0.9, by: 0.2) {
-                let x = fx * Double(b.0.width), y = fy * Double(b.0.height)
-                if let p = wo.skyToPixel(wb.pixelToSky(x, y)) { src.append((x, y)); dst.append(p) }
-            } }
-            if let t = StarMatcher.fitAffine(src, dst) { map = t; how = "Aligned using the plate solutions" }
+        guard let a = StackAlignment.ontoBase(base: baseFlat, baseHeader: b.1, overlay: ovFlat, overlayHeader: o.1) else {
+            throw CombineError.alignmentFailed
         }
-        guard let t = map else { throw CombineError.alignmentFailed }
+        let t = a.map, how = a.how
         let aligned = GPU.shared.warpLanczos(ovFlat, inverse: t, outWidth: baseFlat.width, outHeight: baseFlat.height)
         var covered = 0
         for i in 0..<aligned.planeSize where aligned.data[i].isFinite { covered += 1 }

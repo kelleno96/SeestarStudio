@@ -16,8 +16,41 @@ public struct StackSettings: Codable, Hashable, Sendable {
     public var autoCrop = true
     public var excluded: Set<String> = []       // file names the user rejected manually
     public var fillGaps = true                  // replace uncovered (NaN) pixels with the background
+    /// Stack each night of a filter group on its own and remove that night's sky gradient before the
+    /// nights are combined, instead of pooling every night into one integration and flattening the result
+    /// once. Nights are usually shot under different skies, so one polynomial fitted to the blend of
+    /// their gradients fits none of them. Off = the single-pass behaviour of every stack before this.
+    public var nightWiseBackground = true
     public var combine = CombineOptions()       // used when sessions with different filters are stacked together
     public init() {}
+
+    // Tolerant decode: settings.json written before nightWiseBackground existed must still load, and a
+    // settings file from a future build must not stop this one opening — so every field is optional here.
+    private enum CodingKeys: String, CodingKey {
+        case calibration, integration, autoRejectFrames, fwhmSigma, minStarFraction, maxEccentricity
+        case hardMaxEccentricity, centreReferenceOnRotation, backgroundSigma, weighting, drizzle
+        case drizzlePixfrac, autoCrop, excluded, fillGaps, nightWiseBackground, combine
+    }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        calibration = try c.decodeIfPresent(CalibrationOptions.self, forKey: .calibration) ?? CalibrationOptions()
+        integration = try c.decodeIfPresent(IntegrationOptions.self, forKey: .integration) ?? IntegrationOptions()
+        autoRejectFrames = try c.decodeIfPresent(Bool.self, forKey: .autoRejectFrames) ?? true
+        fwhmSigma = try c.decodeIfPresent(Double.self, forKey: .fwhmSigma) ?? fwhmSigma
+        minStarFraction = try c.decodeIfPresent(Double.self, forKey: .minStarFraction) ?? minStarFraction
+        maxEccentricity = try c.decodeIfPresent(Double.self, forKey: .maxEccentricity) ?? maxEccentricity
+        hardMaxEccentricity = try c.decodeIfPresent(Double.self, forKey: .hardMaxEccentricity) ?? hardMaxEccentricity
+        centreReferenceOnRotation = try c.decodeIfPresent(Bool.self, forKey: .centreReferenceOnRotation) ?? true
+        backgroundSigma = try c.decodeIfPresent(Double.self, forKey: .backgroundSigma) ?? backgroundSigma
+        weighting = try c.decodeIfPresent(Bool.self, forKey: .weighting) ?? true
+        drizzle = try c.decodeIfPresent(Int.self, forKey: .drizzle) ?? 1
+        drizzlePixfrac = try c.decodeIfPresent(Double.self, forKey: .drizzlePixfrac) ?? drizzlePixfrac
+        autoCrop = try c.decodeIfPresent(Bool.self, forKey: .autoCrop) ?? true
+        excluded = try c.decodeIfPresent(Set<String>.self, forKey: .excluded) ?? []
+        fillGaps = try c.decodeIfPresent(Bool.self, forKey: .fillGaps) ?? true
+        nightWiseBackground = try c.decodeIfPresent(Bool.self, forKey: .nightWiseBackground) ?? true
+        combine = try c.decodeIfPresent(CombineOptions.self, forKey: .combine) ?? CombineOptions()
+    }
 }
 
 public struct StackFrame: Codable, Hashable, Sendable {

@@ -18,9 +18,14 @@ public struct BackgroundOptions: Codable, Hashable, Sendable {
     /// The fixed high degrees are a trap: past the point where the surface can describe the sky it
     /// starts describing the nebula, and subtracting that puts a gradient *back* (see `BackgroundExtraction`).
     public var autoDegree = false
+    /// How cautiously to fit: 0 (the default) is today's behaviour for every single-night stack. Above 0
+    /// the fit demands more sky samples per coefficient and keeps a tighter sky mask, because a shallow
+    /// stack's own noise makes a loose fit chase structure. Set by the night-wise stack, which flattens
+    /// each night on its own (`NightCombiner.backgroundOptions`).
+    public var conservative: Float = 0
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case degree, gridSize, tolerance, subtract, manualSamples, useAutomatic, autoDegree }
+    enum CodingKeys: String, CodingKey { case degree, gridSize, tolerance, subtract, manualSamples, useAutomatic, autoDegree, conservative }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         degree = try c.decodeIfPresent(Int.self, forKey: .degree) ?? 2
@@ -30,6 +35,7 @@ public struct BackgroundOptions: Codable, Hashable, Sendable {
         manualSamples = try c.decodeIfPresent([BackgroundSample].self, forKey: .manualSamples) ?? []
         useAutomatic = try c.decodeIfPresent(Bool.self, forKey: .useAutomatic) ?? true
         autoDegree = try c.decodeIfPresent(Bool.self, forKey: .autoDegree) ?? false
+        conservative = try c.decodeIfPresent(Float.self, forKey: .conservative) ?? 0
     }
 }
 
@@ -118,8 +124,10 @@ public enum BackgroundExtraction {
         let deg = o.autoDegree ? chooseDegree(lumPoints(meas), maxDegree: wanted) : wanted
         let tol = max(0.1, Double(o.tolerance))
         // A surface with (d+1)(d+2)/2 coefficients needs samples to spare, or the fit stops being a fit
-        // and becomes an interpolation through whatever survived — which at degree 4 is a disaster.
-        let minSamples = max(12, 4 * (deg + 1) * (deg + 2) / 2)
+        // and becomes an interpolation through whatever survived — which at degree 4 is a disaster. A
+        // cautious fit (a shallow night flattened on its own) asks for more of them still.
+        let conservative = min(1, max(0, Double(o.conservative)))
+        let minSamples = max(12, Int(Double(4 * (deg + 1) * (deg + 2) / 2) * (1 + conservative)))
         for _ in 0..<6 {
             guard keep.count > minSamples else { break }
             let coeffs = robustFit(lumPoints(keep), degree: deg)
