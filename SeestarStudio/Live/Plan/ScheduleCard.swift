@@ -28,6 +28,8 @@ struct ScheduleCard: View {
 
     static let rowH: CGFloat = 34
     static let labelW: CGFloat = 150
+    /// Gestures read locations in the timeline's own space, so `.offset` can't skew them.
+    static let space = "schedule"
     static let snap = 5.0             // minutes
     static let shortest = 10.0        // minutes
 
@@ -57,6 +59,7 @@ struct ScheduleCard: View {
                             .offset(x: x(time, w) - 1).allowsHitTesting(false)
                         scrubber(w)
                     }
+                    .coordinateSpace(name: Self.space)
                 }
                 .frame(height: CGFloat(targets.count) * Self.rowH + 26)
             }
@@ -68,7 +71,8 @@ struct ScheduleCard: View {
     // MARK: Geometry
 
     func x(_ d: Date, _ w: CGFloat) -> CGFloat { Self.labelW + w * CGFloat(d.timeIntervalSince(plan.start) / total) }
-    func minutes(atX px: CGFloat, _ w: CGFloat) -> Double { night.from + Double(px / w) * total / 60 }
+    func minutes(atX px: CGFloat, _ w: CGFloat) -> Double { night.from + Double((px - Self.labelW) / w) * total / 60 }
+    func fraction(atX px: CGFloat, _ w: CGFloat) -> Double { Double(min(1, max(0, (px - Self.labelW) / w))) }
     func snapped(_ m: Double) -> Double { (m / Self.snap).rounded() * Self.snap }
     func slot(of b: PlanBlock) -> TimeSlot { TimeSlot(from: b.start, to: b.end, noon: noon) }
     func clamp(_ s: TimeSlot) -> TimeSlot {
@@ -139,7 +143,7 @@ struct ScheduleCard: View {
         Color.clear.contentShape(Rectangle())
             .frame(width: w, height: Self.rowH - 4)
             .offset(x: Self.labelW, y: 2)
-            .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space)).onChanged { g in
                 guard editable, abs(g.translation.width) >= 4 else { return }
                 let a = snapped(minutes(atX: g.startLocation.x, w)), b = snapped(minutes(atX: g.location.x, w))
                 drag = Drag(target: t.name, original: nil, slot: clamp(TimeSlot(from: min(a, b), to: max(a, b))), fromPlanner: false)
@@ -148,7 +152,7 @@ struct ScheduleCard: View {
                     onSlot(t.name, nil, d.slot, false)
                     drag = nil
                 } else {
-                    time = plan.start.addingTimeInterval(total * Double(min(1, max(0, g.location.x / w))))
+                    time = plan.start.addingTimeInterval(total * fraction(atX: g.location.x, w))
                     selected = t.name
                 }
             })
@@ -184,9 +188,10 @@ struct ScheduleCard: View {
         .offset(x: x(a, w), y: (Self.rowH - 18) / 2)
         .help(set ? "\(label(s)) · your time. Drag to move, drag an end to resize, right-click to remove."
                   : "\(label(s)) · chosen by the planner. Drag it to set its time yourself.")
-        .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space)).onChanged { g in
             guard editable, abs(g.translation.width) >= 3 else { return }
-            let grip: Grip = g.startLocation.x < 7 ? .start : g.startLocation.x > bw - 7 ? .end : .body
+            let lx = g.startLocation.x - x(a, w)
+            let grip: Grip = lx < 7 ? .start : lx > bw - 7 ? .end : .body
             let dm = Double(g.translation.width / w) * total / 60
             var n = s
             switch grip {
@@ -282,8 +287,8 @@ struct ScheduleCard: View {
         Color.clear.contentShape(Rectangle())
             .frame(width: w, height: 22)
             .offset(x: Self.labelW, y: CGFloat(targets.count) * Self.rowH + 2)
-            .gesture(DragGesture(minimumDistance: 0).onChanged { g in
-                time = plan.start.addingTimeInterval(total * Double(min(1, max(0, g.location.x / w))))
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space)).onChanged { g in
+                time = plan.start.addingTimeInterval(total * fraction(atX: g.location.x, w))
             })
     }
 
