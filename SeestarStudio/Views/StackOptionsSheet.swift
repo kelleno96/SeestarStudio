@@ -208,6 +208,16 @@ struct StackOptionsSheet: View {
                 Text("Weighting")
                 Toggle("Weight frames by noise (cleaner frames count more)", isOn: $settings.weighting)
             }
+            if !isMosaic {
+                GridRow {
+                    Text("Sky gradient")
+                    VStack(alignment: .leading) {
+                        Toggle("Remove each night's sky separately (stack per night, flatten, then combine)", isOn: $settings.nightWiseBackground)
+                        Text("Nights are usually shot from different places under different skies, so each night carries its own gradient and one polynomial fitted to the blend fits none of them. This stacks each night on its own, removes that night's sky, then combines the nights on the best night as the base — picked automatically from integration time, sky quality and sharpness.")
+                            .font(.caption2).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
             GridRow {
                 Text("Saturation")
                 VStack(alignment: .leading) {
