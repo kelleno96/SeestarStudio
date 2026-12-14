@@ -53,6 +53,14 @@ final class LiveModel {
     /// Sky-recognition model download in progress (0…1).
     var modelDownload: Double?
     var modelInstalled = SkyModel.isInstalled
+    // Flat capture (phone light panel on the lens).
+    enum FlatStep: Equatable { case idle, pointing, waiting, metering(String), shooting(String, Int, Int), removePanel(Int, Int), done, failed(String) }
+    var flatStep: FlatStep = .idle
+    var flatNotes: [String] = []
+    var flatsSaved: [FlatInfo] = []
+    private var flatTask: Task<Void, Never>?
+    var capturingFlats: Bool { flatTask != nil }
+
     var surveying = false
     var surveyProgress: HorizonSurvey.Progress?
     private var surveyTask: Task<Void, Never>?
@@ -358,6 +366,55 @@ final class LiveModel {
 
     static func stamp() -> String { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HHmm"; return f.string(from: Date()) }
 
+    // MARK: Flats
+
+    /// Point up, wait for the phone, meter, shoot, chime to take the phone off, shoot dark flats, chime done.
+    func captureFlats(options: FlatCapture.Options, flatsDir: URL) {
+        guard let rig, flatTask == nil else { return }
+        flatStep = options.pointUp ? .pointing : .waiting
+        flatNotes = []; flatsSaved = []
+        note("Flat capture started")
+        busy = "Capturing flats"
+        flatTask = Task {
+            do {
+                let saved = try await FlatCapture.run(rig: rig, options: options, flatsDir: flatsDir) { e in
+                    Task { @MainActor in self.handle(e) }
+                }
+                flatsSaved = saved
+                flatStep = .done
+                note("Flats saved: " + saved.map { $0.url.lastPathComponent }.joined(separator: ", "))
+                Chime.done()
+            } catch is CancellationError {
+                flatStep = .idle
+                note("Flat capture cancelled")
+            } catch {
+                flatStep = .failed(error.localizedDescription)
+                note("Flat capture failed: \(error.localizedDescription)", error: true)
+                Chime.problem()
+            }
+            if busy == "Capturing flats" { busy = nil }
+            flatTask = nil
+        }
+    }
+
+    func cancelFlats() { flatTask?.cancel() }
+
+    private func handle(_ e: FlatCapture.Event) {
+        switch e {
+        case .note(let s): flatNotes.append(s); note(s)
+        case .pointing: flatStep = .pointing
+        case .waitingForPanel: flatStep = .waiting; note("Pointing up — lay the phone on the lens, white screen, full brightness")
+        case .panelFound: note("Phone detected"); Chime.found()
+        case .metering(let f, let s, let g, let l):
+            flatStep = .metering(f == "IR" ? "IR-cut" : f)
+            note(String(format: "%@: %.3f s at gain %d → %.0f%% of full scale", f == "IR" ? "IR-cut" : f, s, g, l * 100))
+        case .flat(let f, let d, let t, _): flatStep = .shooting(f == "IR" ? "IR-cut" : f, d, t)
+        case .removePanel: flatStep = .removePanel(0, 1); note("Flats done — take the phone off"); Chime.removePanel()
+        case .dark(let d, let t): flatStep = .removePanel(d, t)
+        case .finished: break
+        }
+    }
+
     // MARK: Imaging
 
     func expose(_ cam: RigCamera, seconds: Double, gain: Int) {
@@ -404,4 +461,18 @@ final class LiveModel {
         do { try FITS.write(f.exposure.cfa, header: f.exposure.header, to: url, depth: .uint16); note("Saved \(url.lastPathComponent)") }
         catch { note("Save failed: \(error.localizedDescription)", error: true) }
     }
+}
+
+/// Sounds for things that need you at the scope.
+enum Chime {
+    static func play(_ name: String, times: Int = 1, gap: Double = 0.7) {
+        for i in 0..<times {
+            DispatchQueue.main.asyncAfter(deadline: .now() + gap * Double(i)) { NSSound(named: NSSound.Name(name))?.play() }
+        }
+    }
+    static func found() { play("Pop") }
+    /// Loud and repeated, and the Dock icon bounces until the app is looked at.
+    static func removePanel() { play("Glass", times: 4); NSApp.requestUserAttention(.criticalRequest) }
+    static func done() { play("Hero", times: 2, gap: 1.0); NSApp.requestUserAttention(.informationalRequest) }
+    static func problem() { play("Basso", times: 2); NSApp.requestUserAttention(.criticalRequest) }
 }

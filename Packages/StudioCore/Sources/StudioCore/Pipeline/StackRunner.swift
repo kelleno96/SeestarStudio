@@ -5,13 +5,13 @@ public enum StackRunner {
     public static func run(library: Library, target: String, sessions: [SessionRecord], settings: StackSettings,
                            mosaic: Bool, title: String, cancel: CancelToken,
                            progress: @escaping (StackProgress) -> Void) throws -> StackRecord {
-        let darks = library.darks()
+        let darks = library.darks(), flats = library.flats()
         var frames = [StackFrame]()
         var settings = settings
         for s in sessions {
             for f in library.frames(session: s.id) {
                 if f.excluded { settings.excluded.insert(f.name) }
-                frames.append(StackFrame(url: f.path, darks: darks))
+                frames.append(StackFrame(url: f.path, darks: darks, flats: flats))
             }
         }
         let (id, folder) = library.newStackFolder(target: target)

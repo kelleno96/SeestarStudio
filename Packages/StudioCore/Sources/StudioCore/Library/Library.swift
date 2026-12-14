@@ -78,6 +78,7 @@ public final class Library: @unchecked Sendable {
 
     public var targetsDir: URL { root.appendingPathComponent("Targets") }
     public var darksDir: URL { root.appendingPathComponent("Darks") }
+    public var flatsDir: URL { root.appendingPathComponent("Flats") }
     public var stacksDir: URL { root.appendingPathComponent("Stacks") }
     public var cacheDir: URL { root.appendingPathComponent(".cache") }
 
@@ -258,6 +259,7 @@ public final class Library: @unchecked Sendable {
     }
 
     public func darks() -> [DarkInfo] { DarkLibrary.scan(darksDir) }
+    public func flats() -> [FlatInfo] { FlatLibrary.scan(flatsDir) }
 
     public func safeName(_ s: String) -> String {
         s.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")

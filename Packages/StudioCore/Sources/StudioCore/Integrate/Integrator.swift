@@ -96,6 +96,9 @@ public struct NormalizedInput: Sendable {
     public var weight: Float
     /// Per-pixel, per-channel saturation mask derived from the raw frame data (nil = no clip info).
     public var clip: ClipMask? = nil
+    /// Satellite / aeroplane / meteor streaks in this frame, in the registered (output) pixels: left out of
+    /// the combine there, so the other frames fill in.
+    public var streaks: [Streak] = []
 }
 
 public struct IntegrationResult: Sendable {
@@ -161,6 +164,13 @@ public enum Integrator {
                                 var vals = [Float](repeating: 0, count: n), wts = [Float](repeating: 0, count: n)
                                 var scratch = [Float](repeating: 0, count: n)
                                 var bandHit = useClip ? [Bool](repeating: false, count: m) : nil
+                                // Pixels of each frame its streaks cover, for this band (nil = no streak here).
+                                var hide = [[Bool]?](repeating: nil, count: n)
+                                for (k, inp) in inputs.enumerated() where !inp.streaks.isEmpty {
+                                    var hm = [Bool](repeating: false, count: m)
+                                    for st in inp.streaks { st.rasterize(width: w, rows: y0, y1, into: &hm) }
+                                    if hm.contains(true) { hide[k] = hm }
+                                }
                                 for c in 0..<ch {
                                     for (k, inp) in inputs.enumerated() {
                                         let dst = stack + k * m
@@ -174,6 +184,7 @@ public enum Integrator {
                                         if useClip {
                                             for k in 0..<n {
                                                 let v = stack[k * m + i]
+                                                if let hm = hide[k], hm[i] { continue }
                                                 if let cm = clips[k], cm.isSet(channel: c, pixel: gi) { dropped += 1; continue }
                                                 if v.isFinite { vals[cnt] = v; wts[cnt] = inputs[k].weight; cnt += 1 }
                                             }
@@ -187,6 +198,15 @@ public enum Integrator {
                                                 }
                                             }
                                         } else {
+                                            for k in 0..<n {
+                                                let v = stack[k * m + i]
+                                                if let hm = hide[k], hm[i] { continue }
+                                                if v.isFinite { vals[cnt] = v; wts[cnt] = inputs[k].weight; cnt += 1 }
+                                            }
+                                        }
+                                        if cnt == 0 {
+                                            // Only streaked frames cover this pixel: better a streak than a hole.
+                                            dropped = 0
                                             for k in 0..<n {
                                                 let v = stack[k * m + i]
                                                 if v.isFinite { vals[cnt] = v; wts[cnt] = inputs[k].weight; cnt += 1 }

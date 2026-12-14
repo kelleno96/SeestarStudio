@@ -109,6 +109,10 @@ public struct CalibrationOptions: Codable, Hashable, Sendable {
     public var optimizeDarkScale = true
     public var cosmeticCorrection = true
     public var cosmeticSigma: Float = 6
+    /// Divide by the library's master flat for the frame's filter. Optional so settings saved before flats
+    /// existed still load; nil = on.
+    public var useFlats: Bool? = nil
+    public var appliesFlats: Bool { useFlats ?? true }
     public init() {}
 }
 

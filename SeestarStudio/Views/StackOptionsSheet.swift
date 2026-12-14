@@ -32,6 +32,27 @@ struct StackOptionsSheet: View {
     var frames: Int { sessions.reduce(0) { $0 + $1.frameCount } }
     var exposure: Double { sessions.reduce(0) { $0 + $1.totalExposure } }
     var darks: [DarkInfo] { model.library.darks() }
+    /// Filters among these sessions' app-captured frames that no master flat covers (nil until checked).
+    @State private var missingFlats: [String]? = nil
+
+    func checkFlats() {
+        let lib = model.library, sessions = sessions
+        Task.detached(priority: .utility) {
+            let flats = lib.flats()
+            var missing = Set<String>()
+            for s in sessions {
+                // Frames the Seestar saved itself are already flat-fielded.
+                guard let first = lib.frames(session: s.id).first, let h = try? FITS.readHeader(first.path),
+                      !(h.string("CREATOR") ?? "").contains("ZWO") else { continue }
+                if FlatLibrary.best(filter: h.string("FILTER") ?? s.filter, date: s.start, in: flats) == nil {
+                    let f = FlatLibrary.normalise(h.string("FILTER") ?? s.filter)
+                    missing.insert(f == "IRCUT" ? "IR-cut" : f)
+                }
+            }
+            let list = missing.sorted()
+            await MainActor.run { missingFlats = list }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -71,6 +92,17 @@ struct StackOptionsSheet: View {
             }
 
             if mixedFilters { combineSection }
+            if let missing = missingFlats, !missing.isEmpty, settings.calibration.appliesFlats {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "iphone.gen3").font(.title2).foregroundStyle(Theme.warm)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Capture flat frames first?").font(.headline)
+                        Text("There's no master flat for \(missing.joined(separator: " or ")) yet. Frames this app captures come off the Seestar without its flat-field correction, so the vignetting and faint vertical banding will stay in the stack. Live → Flat frames makes them in about ten minutes with your phone on the lens; then restack. Or stack anyway and add flats later.")
+                            .font(.callout).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .card(padding: 12)
+            }
             darkSummary
 
             DisclosureGroup("Advanced settings", isExpanded: $showAdvanced) {
@@ -92,6 +124,7 @@ struct StackOptionsSheet: View {
         }
         .padding(24)
         .frame(width: 720)
+        .onAppear(perform: checkFlats)
         .background(Theme.panel)
     }
 
@@ -115,9 +148,10 @@ struct StackOptionsSheet: View {
                 Text(settings.combine.mode.explanation).font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Text("Blend strength").font(.callout)
-                    Slider(value: $settings.combine.strength, in: 0...1.5).frame(width: 180)
+                    Slider(value: $settings.combine.strength, in: settings.combine.mode.strengthRange).frame(width: 180)
                     Text(String(format: "%.2f", settings.combine.strength)).monospacedDigit().font(.callout)
                 }
+                Text(settings.combine.mode.strengthHelp).font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 Text("You can re-blend later with “Combine IR-cut + LP…” on the target page.").font(.caption2).foregroundStyle(Theme.faint)
             }
         }
@@ -225,6 +259,12 @@ struct StackOptionsSheet: View {
                     }.frame(width: 380).disabled(!settings.calibration.useDarks)
                     Toggle("Optimise dark scaling (minimise noise)", isOn: $settings.calibration.optimizeDarkScale).disabled(!settings.calibration.useDarks)
                     Toggle("Cosmetic correction (hot & cold pixels)", isOn: $settings.calibration.cosmeticCorrection)
+                    Toggle("Divide by master flats (from Live → Flat frames)", isOn: Binding(
+                        get: { settings.calibration.appliesFlats }, set: { settings.calibration.useFlats = $0 }))
+                        .help("Each frame is divided by the newest master flat for its filter taken before it — the correction the Seestar app applies to its own frames.")
+                    Toggle("Flatten vignetting (measured from the lights)", isOn: Binding(
+                        get: { settings.flattensVignetting }, set: { settings.flattenVignetting = $0 }))
+                        .help("Divides each frame by the lens falloff, measured from the sky in all the frames, before stacking. Evens out the corners; on deep stacks it can make the sensor's faint banding easier to see.")
                 }
             }
             if !isMosaic {

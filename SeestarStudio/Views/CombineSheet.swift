@@ -46,7 +46,8 @@ struct CombineSheet: View {
                         .pickerStyle(.radioGroup).labelsHidden()
                     Text(options.mode.explanation).font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     SliderRow(label: options.mode == .bicolor ? "Ha in green (warmer)" : "Blend strength", value: $options.strength,
-                              range: options.mode == .bicolor ? 0...1 : 0...1.5)
+                              range: options.mode.strengthRange)
+                    Text(options.mode.strengthHelp).font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     if options.mode == .bicolor {
                         SliderRow(label: "OIII (teal) brightness", value: $options.oiiiBoost, range: 0.2...3)
                     }

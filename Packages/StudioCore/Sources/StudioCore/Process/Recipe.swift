@@ -27,9 +27,12 @@ public struct StretchOptions: Codable, Hashable, Sendable {
 
 /// A non-destructive edit: everything applied on top of the linear master, in a fixed, sensible order.
 public struct EditRecipe: Codable, Hashable, Sendable {
-    public var rotation = 0               // 0/90/180/270
+    public var rotation = 0               // quarter turns, clockwise on screen: 0/90/180/270
     public var flipHorizontal = false
-    public var crop: PixelRect? = nil     // in master pixel coordinates (file order)
+    /// Free rotation, degrees clockwise (before the mirror and quarter turns), applied first; −180…180.
+    public var angle: Double = 0
+    /// In the coordinates of the master after `angle` (data order, rows top-down), before mirror/quarter turns.
+    public var crop: PixelRect? = nil
 
     public var backgroundEnabled = true
     public var background = BackgroundOptions()
@@ -60,7 +63,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     /// Every field is optional on the wire, so a recipe saved by an older build still opens — a missing
     /// key means "whatever this build considers the default", never "the whole edit is lost".
     enum CodingKeys: String, CodingKey {
-        case rotation, flipHorizontal, crop, backgroundEnabled, background, colorEnabled, colorMode
+        case rotation, flipHorizontal, angle, crop, backgroundEnabled, background, colorEnabled, colorMode
         case deconvEnabled, sharpen, stretch, starsEnabled, stars, denoiseEnabled, denoise
         case multiscale, toneMap, tone
     }
@@ -68,6 +71,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         let c = try d.container(keyedBy: CodingKeys.self)
         rotation = try c.decodeIfPresent(Int.self, forKey: .rotation) ?? 0
         flipHorizontal = try c.decodeIfPresent(Bool.self, forKey: .flipHorizontal) ?? false
+        angle = try c.decodeIfPresent(Double.self, forKey: .angle) ?? 0
         crop = try c.decodeIfPresent(PixelRect.self, forKey: .crop)
         backgroundEnabled = try c.decodeIfPresent(Bool.self, forKey: .backgroundEnabled) ?? true
         background = try c.decodeIfPresent(BackgroundOptions.self, forKey: .background) ?? BackgroundOptions()
@@ -90,7 +94,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     /// Hash of the recipe up to and including a stage (for caching).
     func key(through s: Stage) -> Int {
         var h = Hasher()
-        h.combine(rotation); h.combine(flipHorizontal); h.combine(crop)
+        h.combine(rotation); h.combine(flipHorizontal); h.combine(angle); h.combine(crop)
         if s.rawValue >= Stage.background.rawValue { h.combine(backgroundEnabled); if backgroundEnabled { h.combine(background) } }
         if s.rawValue >= Stage.color.rawValue { h.combine(colorEnabled); if colorEnabled { h.combine(colorMode) } }
         if s.rawValue >= Stage.deconv.rawValue { h.combine(deconvEnabled); if deconvEnabled { h.combine(sharpen.iterations); h.combine(sharpen.psfFWHM); h.combine(sharpen.deconvStrength); h.combine(sharpen.skyGuard) } }
@@ -135,6 +139,7 @@ public final class StudioPipeline: @unchecked Sendable {
     /// Geometry applied to the image (crop happens in master coordinates, scaled for proxies).
     func geometry(_ img: Image, _ r: EditRecipe) -> Image {
         var out = img
+        if r.angle != 0 { out = Straighten.rotate(out, degrees: r.angle) }
         if let c = r.crop {
             out = out.cropped(PixelRect(x: Int(Double(c.x) * scale), y: Int(Double(c.y) * scale),
                                         width: Int(Double(c.width) * scale), height: Int(Double(c.height) * scale)))
@@ -168,7 +173,9 @@ public final class StudioPipeline: @unchecked Sendable {
                 var adj = s
                 adj.pairs = s.pairs.map { p in
                     var st = p.star
-                    st.x = (st.x - cx) * scale; st.y = (st.y - cy) * scale; st.fwhm *= scale
+                    let f = Straighten.forward(st.x, st.y, width: Int(Double(source.width) / scale),
+                                               height: Int(Double(source.height) / scale), degrees: r.angle)
+                    st.x = (f.x - cx) * scale; st.y = (f.y - cy) * scale; st.fwhm *= scale
                     return (st, p.catalog)
                 }.filter { $0.star.x > 5 && $0.star.y > 5 && $0.star.x < Double(bg.width - 5) && $0.star.y < Double(bg.height - 5) }
                 sol = adj
@@ -241,9 +248,10 @@ public final class StudioPipeline: @unchecked Sendable {
         var out = img
         if r.flipHorizontal { out = out.flippedHorizontally() }
         switch ((r.rotation % 360) + 360) % 360 {
-        case 90: out = out.rotated90(clockwise: true)
+        // `rotated90(clockwise: false)` maps (x, y) → (h−1−y, x): clockwise as displayed (rows top-down).
+        case 90: out = out.rotated90(clockwise: false)
         case 180: out = out.rotated90(clockwise: true).rotated90(clockwise: true)
-        case 270: out = out.rotated90(clockwise: false)
+        case 270: out = out.rotated90(clockwise: true)
         default: break
         }
         return out

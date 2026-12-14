@@ -17,13 +17,19 @@ public struct StackSettings: Codable, Hashable, Sendable {
     public var excluded: Set<String> = []       // file names the user rejected manually
     public var fillGaps = true                  // replace uncovered (NaN) pixels with the background
     public var combine = CombineOptions()       // used when sessions with different filters are stacked together
+    /// Take the vignetting (and the camera-fixed part of the light-pollution gradient) out of every frame
+    /// before stacking, measured from the lights themselves — see `SkyFlattening`. nil = off (an optional, so
+    /// settings saved before it existed still load).
+    public var flattenVignetting: Bool? = nil
+    public var flattensVignetting: Bool { flattenVignetting ?? false }
     public init() {}
 }
 
 public struct StackFrame: Codable, Hashable, Sendable {
     public var url: URL
     public var darks: [DarkInfo]                // candidate darks (per night / session)
-    public init(url: URL, darks: [DarkInfo]) { self.url = url; self.darks = darks }
+    public var flats: [FlatInfo] = []           // candidate master flats (any filter; matched per frame)
+    public init(url: URL, darks: [DarkInfo], flats: [FlatInfo] = []) { self.url = url; self.darks = darks; self.flats = flats }
 }
 
 public struct FrameReport: Codable, Hashable, Sendable, Identifiable {
@@ -42,6 +48,10 @@ public struct FrameReport: Codable, Hashable, Sendable, Identifiable {
     public var weight: Float?
     public var accepted: Bool
     public var reason: String?
+    /// Satellite, aeroplane and meteor streaks masked out of this frame (nil = not looked for).
+    public var streaks: Int? = nil
+    /// The master flat this frame was divided by (nil = none).
+    public var flat: String? = nil
     public var id: String { name }
 }
 
@@ -71,6 +81,8 @@ public struct StackResult: Sendable {
     public var referenceName: String
     public var totalExposure: Double
     public var elapsed: Double
+    /// How the vignetting was taken out (nil = it wasn't: off, or too few frames).
+    public var vignetting: String? = nil
 }
 
 public enum StackError: Error, LocalizedError {
@@ -92,6 +104,7 @@ public final class Stacker: @unchecked Sendable {
     let progress: (StackProgress) -> Void
 
     private var darkCache: [URL: MasterDark] = [:]
+    private var flatCache: [URL: MasterFlat] = [:]
     private let darkLock = NSLock()
     private var darkModels: [Set<URL>: DarkModel?] = [:]
 
@@ -115,6 +128,21 @@ public final class Stacker: @unchecked Sendable {
         var metrics: FrameMetrics
         var pattern: String
         var width: Int, height: Int
+    }
+
+    /// The master flat for a frame — none for frames the Seestar saved itself, which it has already
+    /// flat-fielded (only the raw frames it hands out over Alpaca need it).
+    func flat(for h: FITSHeader, _ f: StackFrame) -> FlatInfo? {
+        guard settings.calibration.appliesFlats, !f.flats.isEmpty, !(h.string("CREATOR") ?? "").contains("ZWO") else { return nil }
+        return FlatLibrary.best(filter: h.string("FILTER"), date: h.dateObs, in: f.flats)
+    }
+
+    func masterFlat(_ info: FlatInfo) -> MasterFlat? {
+        darkLock.lock(); defer { darkLock.unlock() }
+        if let f = flatCache[info.url] { return f }
+        guard let f = try? MasterFlat(info: info) else { return nil }
+        flatCache[info.url] = f
+        return f
     }
 
     func masterDark(_ info: DarkInfo) -> MasterDark? {
@@ -147,8 +175,9 @@ public final class Stacker: @unchecked Sendable {
         if raw.channels == 3 {   // already colour (rare: Seestar stacks)
             return (raw, h, raw, nil, 0, clip)
         }
-        let (cal, k) = Calibrator.calibrate(raw, lightTemperature: h.temperature ?? 20, dark: md, pattern: pattern,
+        var (cal, k) = Calibrator.calibrate(raw, lightTemperature: h.temperature ?? 20, dark: md, pattern: pattern,
                                             options: settings.calibration)
+        if let fi = flat(for: h, f), let mf = masterFlat(fi) { _ = mf.apply(to: &cal) }
         let rgb = GPU.shared.debayer(cal, pattern: h.bayerPattern ?? "GRBG")
         return (rgb, h, cal, darkInfo, k, clip)
     }
@@ -161,6 +190,8 @@ public final class Stacker: @unchecked Sendable {
         // ---------------------------------------------------------------- 1. analyse
         var reports = [FrameReport?](repeating: nil, count: frames.count)
         var analyses = [Analysis?](repeating: nil, count: frames.count)
+        let measureFlat = settings.flattensVignetting
+        var skyGrids = [Int: (nx: Int, ny: Int, levels: [[Float]])]()
         let lock = NSLock()
         var done = 0
         let workers = 6
@@ -177,11 +208,13 @@ public final class Stacker: @unchecked Sendable {
                     let (rgb, h, _, dk, k, _) = try prepare(f)
                     rep.date = h.dateObs; rep.exposure = h.exposure ?? 0; rep.temperature = h.temperature ?? 0
                     rep.dark = dk?.url.lastPathComponent; rep.darkScale = dk == nil ? nil : k
+                    rep.flat = flat(for: h, f)?.url.lastPathComponent
                     let lum = rgb.luminance()
                     let (stars, bg) = StarDetector.detect(lum, maxStars: 1500)
                     let m = StarDetector.metrics(stars: stars, background: bg)
                     rep.metrics = m
                     let bgs = (0..<rgb.channels).map { Stats.clippedMedianSigma(Stats.sample(rgb, channel: $0, maxSamples: 100_000)).median }
+                    if measureFlat { let g = SkyFlattening.sensorGrid(rgb); lock.lock(); skyGrids[i] = g; lock.unlock() }
                     lock.lock(); analyses[i] = Analysis(stars: stars, background: bgs, metrics: m, pattern: h.bayerPattern ?? "GRBG",
                                                          width: rgb.width, height: rgb.height); lock.unlock()
                 } catch {
@@ -219,7 +252,11 @@ public final class Stacker: @unchecked Sendable {
                 let (em, es) = ms { $0.eccentricity }
                 // Alt-az field rotation smears stars a little in every sub, so judge shape against the night's
                 // typical shape rather than a fixed number; only clear outliers (wind, a bump) go.
-                let eLimit = max(settings.maxEccentricity, min(settings.hardMaxEccentricity, em + max(0.05, 2.5 * es)))
+                // The hard limit is for nights when stars are normally round: when every frame is that elongated
+                // (long subs near the pole, where the field turns fastest), it would throw out the rounder half
+                // of perfectly ordinary frames, so it never sits closer than 0.05 above the typical frame.
+                let relative = em + max(0.05, 2.5 * es)
+                let eLimit = max(settings.maxEccentricity, min(max(settings.hardMaxEccentricity, em + 0.05), relative))
                 for i in measured {
                     let m = reps[i].metrics!
                     if m.starCount < 12 { reps[i].accepted = false; reps[i].reason = "Too few stars (\(m.starCount))" }
@@ -304,10 +341,22 @@ public final class Stacker: @unchecked Sendable {
         }
         progress(StackProgress(phase: .registering, fraction: 1, message: "\(accepted.count) of \(frames.count) frames accepted", preview: nil, reports: reps))
 
+        // Vignetting (no flats): measured across the accepted frames, in camera coordinates, and divided out of
+        // each frame before it's warped. Frames of another size than the reference are left as they are.
+        var frameFlat: FrameFlat? = nil
+        var flatNote: String? = nil
+        if measureFlat, let (ff, note) = SkyFlattening.flat(from: accepted.filter { analyses[$0]?.width == ref.width && analyses[$0]?.height == ref.height }
+                                                                          .compactMap { skyGrids[$0] }, width: ref.width, height: ref.height) {
+            frameFlat = ff
+            flatNote = note
+            progress(StackProgress(phase: .registering, fraction: 1, message: note, preview: nil, reports: nil))
+        }
+
         // ---------------------------------------------------------------- 4. calibrate + warp to cache
         let W = ref.width, H = ref.height
         var cached = [Int: CachedFrame]()
         var norms = [Int: NormalizedInput]()
+        var streaks = [Int: [Streak]]()
         let pw = max(1, W / 4), ph = max(1, H / 4)
         var previewSum = [Float](repeating: 0, count: pw * ph * 3), previewW = [Float](repeating: 0, count: pw * ph * 3)
         done = 0
@@ -319,7 +368,8 @@ public final class Stacker: @unchecked Sendable {
                 if cancel.isCancelled || thrown != nil { return }
                 let i = accepted[k]
                 do {
-                    let (rgb, _, _, _, _, clip) = try prepare(frames[i])
+                    var (rgb, _, _, _, _, clip) = try prepare(frames[i])
+                    frameFlat?.apply(to: &rgb)
                     let inv = reps[i].transform!.inverse
                     let warped = GPU.shared.warpLanczos(rgb, inverse: inv, outWidth: W, outHeight: H)
                     // Carry the saturation mask through the same registration transform, one plane at a
@@ -334,13 +384,15 @@ public final class Stacker: @unchecked Sendable {
                         }
                         mask = m
                     }
+                    // Satellites, aeroplanes, meteors: found in the registered frame, so they line up across frames.
+                    let found = StreakDetector.detect(warped.luminance())
                     let cf = try CachedFrame.write(warped, to: cacheDir.appendingPathComponent("f\(i).f16"))
                     let a = analyses[i]!
                     let s = reps[i].photometricScale ?? 1
                     let inp = NormalizedInput(frame: cf, offset: a.background, scale: s, target: refBg, weight: reps[i].weight ?? 1, clip: mask)
                     let small = warped.resized(width: pw, height: ph)
                     lock.lock()
-                    cached[i] = cf; norms[i] = inp
+                    cached[i] = cf; norms[i] = inp; streaks[i] = found
                     for c in 0..<3 { for j in 0..<(pw * ph) {
                         let v = small.data[c * pw * ph + j]
                         if v.isFinite { previewSum[c * pw * ph + j] += ((v - a.background[c]) * s + refBg[c]); previewW[c * pw * ph + j] += 1 }
@@ -358,6 +410,11 @@ public final class Stacker: @unchecked Sendable {
         defer { for c in cached.values { c.delete() } }
         if let t = thrown { throw t }
         try cancel.check()
+
+        // Something found in the same place in many frames is in the sky, not passing through: keep it.
+        let kept = accepted.filter { norms[$0] != nil }
+        let cleaned = StreakDetector.dropRecurring(kept.map { streaks[$0] ?? [] })
+        for (k, i) in kept.enumerated() { norms[i]?.streaks = cleaned[k]; reps[i].streaks = cleaned[k].count }
 
         // ---------------------------------------------------------------- 5. integrate
         let inputs = accepted.compactMap { norms[$0] }
@@ -410,8 +467,10 @@ public final class Stacker: @unchecked Sendable {
         header.setString("IMAGETYP", "Master Light")
 
         progress(StackProgress(phase: .done, fraction: 1, message: "Stacked \(accepted.count) frames", preview: nil, reports: reps))
+        if flatNote != nil { header.set("SYNFLAT", 1, comment: "vignetting measured from the lights, divided out") }
         return StackResult(image: image, header: header, rejectionMap: rejection, coverage: coverage, reports: reps, crop: crop,
-                           referenceName: reps[refIdx].name, totalExposure: totalExp, elapsed: Date().timeIntervalSince(t0))
+                           referenceName: reps[refIdx].name, totalExposure: totalExp, elapsed: Date().timeIntervalSince(t0),
+                           vignetting: flatNote)
     }
 }
 

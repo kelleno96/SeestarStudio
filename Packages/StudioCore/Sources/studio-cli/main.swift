@@ -242,6 +242,7 @@ if args.count > 1 && args[1] == "stack" {
     if ProcessInfo.processInfo.environment["DARKMODE"] == "nearest" { settings.calibration.darkMode = .nearest }
     if ProcessInfo.processInfo.environment["DARKOPT"] == "0" { settings.calibration.optimizeDarkScale = false }
     if ProcessInfo.processInfo.environment["CENTREREF"] == "0" { settings.centreReferenceOnRotation = false }
+    settings.flattenVignetting = ProcessInfo.processInfo.environment["FLAT"] == "1"
     if let e = ProcessInfo.processInfo.environment["MAXECC"], let v = Double(e) { settings.maxEccentricity = v; settings.hardMaxEccentricity = v }
     let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "fit" }.sorted { $0.lastPathComponent < $1.lastPathComponent }.prefix(limit)
@@ -249,8 +250,12 @@ if args.count > 1 && args[1] == "stack" {
     let st = Stacker(settings: settings, cacheDir: out.deletingLastPathComponent().appendingPathComponent("cache"), cancel: CancelToken()) { p in
         if p.phase.rawValue != lastPhase { lastPhase = p.phase.rawValue; print("[\(p.phase.rawValue)] \(p.message)") }
     }
-    let r = try st.run(files.map { StackFrame(url: $0, darks: darks) })
+    let flats = ProcessInfo.processInfo.environment["FLATS"].map { FlatLibrary.scan(URL(fileURLWithPath: $0)) } ?? []
+    let r = try st.run(files.map { StackFrame(url: $0, darks: darks, flats: flats) })
+    if !flats.isEmpty { print("flats: " + Set(r.reports.compactMap(\.flat)).sorted().joined(separator: ", ")) }
     for rep in r.reports where !rep.accepted { print("  rejected \(rep.name): \(rep.reason ?? "")") }
+    print(r.vignetting ?? "no vignetting correction")
+    for rep in r.reports where (rep.streaks ?? 0) > 0 { print("  \(rep.streaks!) streak(s) masked in \(rep.name)") }
     print(String(format: "done in %.1fs: %d frames, ref %@, crop %@, size %dx%d", r.elapsed, r.reports.filter { $0.accepted }.count, r.referenceName, String(describing: r.crop), r.image.width, r.image.height))
     try FITS.write(r.image, header: r.header, to: out)
     let darks2 = Set(r.reports.compactMap { $0.dark }).count
@@ -434,6 +439,99 @@ if args.count > 3 && args[1] == "deconvtest" {
 }
 
 // satcheck <fit>: where highlights clip, stage by stage (source, colour, stretch).
+// studio-cli streaks <folder of lights> [out folder]: which frames have satellite / aeroplane / meteor streaks,
+// with a stretched preview of each flagged frame and its masks drawn in red.
+if args.count > 2 && args[1] == "streaks" {
+    let dir = URL(fileURLWithPath: args[2])
+    let out = args.count > 3 ? URL(fileURLWithPath: args[3]) : nil
+    if let out { try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true) }
+    let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        .filter { ["fit", "fits"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    var flagged = 0
+    let t0 = Date()
+    for f in files {
+        var (img, hdr) = try FITS.read(f)
+        if img.channels == 1 { img = GPU.shared.debayer(img, pattern: hdr.bayerPattern ?? "GRBG") }
+        let found = StreakDetector.detect(img.luminance())
+        guard !found.isEmpty else { continue }
+        flagged += 1
+        print(f.lastPathComponent, found.map { String(format: "(%.0f,%.0f)-(%.0f,%.0f) ±%.0f", $0.x0, $0.y0, $0.x1, $0.y1, $0.halfWidth) }.joined(separator: " "))
+        if let out {
+            var show = Stretch.auto(img.downsampled(maxEdge: 1600))
+            let k = Double(img.width) / Double(show.width)
+            let ps = show.planeSize
+            for y in 0..<show.height { for x in 0..<show.width {
+                let d = found.map { $0.distance(Double(x) * k, Double(y) * k) - $0.halfWidth }.min() ?? 9
+                if abs(d) < k { show.data[y * show.width + x] = 1; show.data[ps + y * show.width + x] = 0; show.data[2 * ps + y * show.width + x] = 0 }
+            } }
+            if let cg = ImageExport.cgImage(show) {
+                try ImageExport.write(cg, to: out.appendingPathComponent(f.deletingPathExtension().lastPathComponent + ".jpg"), type: .jpeg)
+            }
+        }
+    }
+    print("\(flagged) of \(files.count) frames have streaks (\(String(format: "%.1f", Date().timeIntervalSince(t0))) s)")
+    exit(0)
+}
+
+// studio-cli bgcompare <stack.fits> <out dir>: the background models side by side — a stretched preview and an
+// exaggerated sky map (±40 block-σ) of each, with the sky's spread printed — for judging gradient removal.
+if args.count > 3 && args[1] == "bgcompare" {
+    let (img, _) = try FITS.read(URL(fileURLWithPath: args[2]))
+    let out = URL(fileURLWithPath: args[3])
+    try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+    print("size", img.width, img.height, img.channels)
+    // Sky map: per block, the clipped median of each channel (stars gone); shown as the deviation from the
+    // frame's sky in units of the noise, ±6σ of the *stack* noise mapped to the full range, so any gradient
+    // the eye might see after a hard stretch shows plainly. Also prints the sky's spread.
+    func skyMap(_ im: Image) -> (Image, String) {
+        let bs = max(8, max(im.width, im.height) / 96)
+        let gw = im.width / bs, gh = im.height / bs
+        var out = Image(width: gw, height: gh, channels: 3, fill: 0)
+        var line = ""
+        for c in 0..<min(3, im.channels) {
+            var vals = [Float](repeating: 0, count: gw * gh)
+            var noises = [Float]()
+            DispatchQueue.concurrentPerform(iterations: gh) { by in
+                for bx in 0..<gw {
+                    var v = [Float](); v.reserveCapacity(bs * bs)
+                    for y in (by * bs)..<((by + 1) * bs) { for x in (bx * bs)..<((bx + 1) * bs) { let s = im.data[c * im.planeSize + y * im.width + x]; if s.isFinite { v.append(s) } } }
+                    vals[by * gw + bx] = v.count > 10 ? Stats.clippedMedianSigma(v, kappa: 2, iterations: 3).median : .nan
+                }
+            }
+            let (_, sd) = Stats.clippedMedianSigma(Stats.sample(im, channel: c, maxSamples: 200_000), kappa: 2.5)
+            noises.append(sd)
+            let fin = vals.filter(\.isFinite).sorted()
+            let med = fin[fin.count / 2]
+            // per-block median noise is sd/bs: show ±(range) where range = 40 × that
+            let range = 40 * sd / Float(bs)
+            for i in 0..<(gw * gh) { out.data[c * gw * gh + i] = vals[i].isFinite ? max(0, min(1, 0.5 + 0.5 * (vals[i] - med) / range)) : 0 }
+            let p5 = fin[fin.count / 20], p95 = fin[fin.count * 19 / 20]
+            line += String(format: " %@ spread p5–p95 %.1f block-σ (%.4f)", ["R", "G", "B"][c], (p95 - p5) / (sd / Float(bs)), p95 - p5)
+        }
+        return (out, line)
+    }
+    func save(_ name: String, _ im: Image) throws {
+        let small = im.downsampled(maxEdge: 1200)
+        try ImageExport.write(ImageExport.cgImage(Stretch.auto(small, linked: false))!, to: out.appendingPathComponent(name + ".jpg"), type: .jpeg)
+        let (m, line) = skyMap(im)
+        try ImageExport.write(ImageExport.cgImage(m.resized(width: m.width * 4, height: m.height * 4))!, to: out.appendingPathComponent(name + "-map.png"), type: .png)
+        print(name.padding(toLength: 12, withPad: " ", startingAt: 0), line)
+    }
+    try save("0-raw", img)
+    var o = BackgroundOptions()
+    let r2 = BackgroundExtraction.run(img, options: o)
+    try save("1-poly2", r2.corrected)
+    o.degree = 4; o.autoDegree = true
+    let r4 = BackgroundExtraction.run(img, options: o)
+    print("auto degree", r4.degree)
+    try save("2-polyauto", r4.corrected)
+    var os = BackgroundOptions(); os.smooth = true
+    try save("3-smooth", BackgroundExtraction.run(img, options: os).corrected)
+    os.subtract = false
+    try save("4-smooth-divide", BackgroundExtraction.run(img, options: os).corrected)
+    exit(0)
+}
+
 if args.count > 2 && args[1] == "satcheck" {
     var (img, hdr) = try FITS.read(URL(fileURLWithPath: args[2]))
     if img.channels == 1, let pat = hdr.bayerPattern { img = GPU.shared.debayer(img, pattern: pat) }

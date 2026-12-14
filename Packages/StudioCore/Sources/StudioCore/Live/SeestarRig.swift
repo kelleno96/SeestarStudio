@@ -241,16 +241,43 @@ public final class SeestarRig: @unchecked Sendable {
             try await client.put(d, "gain", ["Gain": String(gain)])
             lastGain[cam.rawValue] = gain
         }
-        let start = Date()
-        try await client.put(d, "startexposure", ["Duration": String(seconds), "Light": light ? "true" : "false"])
+        var start = Date()
+        // The scope refuses to start while it thinks an earlier capture is still going ("capture is active":
+        // a long sub it never finished, say). Abort that and try again before giving up.
+        for attempt in 1...4 {
+            start = Date()
+            do {
+                try await client.put(d, "startexposure", ["Duration": String(seconds), "Light": light ? "true" : "false"])
+                break
+            } catch let AlpacaError.device(_, msg) where msg.localizedCaseInsensitiveContains("capture is active") {
+                guard attempt < 4 else {
+                    throw AlpacaError.badResponse("the Seestar is still busy with another capture and won't stop it — check the Seestar app isn't imaging, or restart the scope")
+                }
+                _ = try? await client.put(d, "abortexposure", timeout: 10)
+                try await Task.sleep(for: .seconds(Double(attempt) * 3))
+            }
+        }
         // Read the header data (position, temperature, focus…) while the shutter is open instead of before.
         async let preStatus = status()
         do {
-            try await Task.sleep(for: .seconds(max(0, seconds - 0.3)))
+            // Long subs: look in on the camera every few seconds while the shutter is open, so a camera error
+            // fails now rather than at the end, and an exposure the camera dropped says when it went idle.
+            var state: Int?, idleSince: Double?
+            while Date().timeIntervalSince(start) < seconds - 5 {
+                try await Task.sleep(for: .seconds(min(5, max(0.1, seconds - 0.3 - Date().timeIntervalSince(start)))))
+                state = try? await client.int(d, "camerastate")
+                if state == 5 { throw AlpacaError.badResponse("the camera reported an error \(Int(Date().timeIntervalSince(start))) s into a \(Int(seconds)) s exposure") }
+                if state == 0, idleSince == nil { idleSince = Date().timeIntervalSince(start) }
+            }
+            try await Task.sleep(for: .seconds(max(0, seconds - 0.3 - Date().timeIntervalSince(start))))
             while try await !client.bool(d, "imageready") {
                 try await Task.sleep(for: .milliseconds(200))
                 if Date().timeIntervalSince(start) > seconds + 120 {
-                    throw AlpacaError.badResponse("exposure never finished")
+                    state = try? await client.int(d, "camerastate")
+                    let names = ["idle", "waiting", "exposing", "reading out", "downloading", "error"]
+                    let st = state.flatMap { names.indices.contains($0) ? names[$0] : nil } ?? "unknown"
+                    let idle = idleSince.map { "; it first read idle \(Int($0)) s in" } ?? ""
+                    throw AlpacaError.badResponse("a \(Int(seconds)) s exposure never finished (camera state: \(st), 2 min after it should have\(idle))")
                 }
             }
         } catch {

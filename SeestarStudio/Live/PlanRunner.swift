@@ -371,11 +371,14 @@ final class PlanRunner {
         let st = stacks[key] ?? LiveStacker(target: target)
         stacks[key] = st
         Task {
-            let snap = await Task.detached(priority: .utility) { () -> (CGImage?, LiveStacker.Snapshot?) in
-                if case .rejected(let why) = st.add(e) { _ = why }
-                guard let s = st.snapshot() else { return (nil, nil) }
-                return (ImageExport.cgImage(s.image.downsampled(maxEdge: 1400)), s)
+            let snap = await Task.detached(priority: .utility) { () -> (CGImage?, LiveStacker.Snapshot?, String?) in
+                var why: String? = nil
+                if case .rejected(let w) = st.add(e) { why = w }
+                guard let s = st.snapshot() else { return (nil, nil, why) }
+                return (ImageExport.cgImage(s.image.downsampled(maxEdge: 1400)), s, why)
             }.value
+            // Trailed frames are worth a line in the log (wind, a bump, tracking); the rest are routine.
+            if let why = snap.2, why.hasPrefix("trailed") { live.note("\(target): frame left out of the live stack — \(why)") }
             // Only show the target we're on (an older frame finishing late mustn't flip the view back).
             guard let s = snap.1, (target == currentTarget && panel == currentPanel) || currentTarget == nil else { return }
             let name = panel.map { "\(target) · panel \($0 + 1)" } ?? target

@@ -3,46 +3,106 @@ import StudioCore
 
 struct FramingTool: View {
     @Bindable var studio: StudioModel
-    @State private var margins: [Float] = [0, 0, 0, 0]   // left, right, top, bottom (fraction)
+    @State private var angleText = ""
+
+    enum Shape: String, CaseIterable, Identifiable {
+        case free = "Free", original = "Original", square = "1:1", r4x3 = "4:3", r3x2 = "3:2", r16x9 = "16:9", r19x13 = "19:13", r5x4 = "5:4"
+        var id: String { rawValue }
+        var ratio: Double? {
+            switch self { case .free, .original: nil; case .square: 1; case .r4x3: 4 / 3; case .r3x2: 3 / 2; case .r16x9: 16 / 9; case .r19x13: 19 / 13; case .r5x4: 5 / 4 }
+        }
+    }
+    @State private var shape: Shape = .free
+    @State private var portrait = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Button { studio.recipe.rotation = (studio.recipe.rotation + 270) % 360 } label: { Image(systemName: "rotate.left") }.help("Rotate left")
-                Button { studio.recipe.rotation = (studio.recipe.rotation + 90) % 360 } label: { Image(systemName: "rotate.right") }.help("Rotate right")
+                Button { studio.recipe.rotation = (studio.recipe.rotation + 270) % 360 } label: { Image(systemName: "rotate.left") }.help("Turn 90° left")
+                Button { studio.recipe.rotation = (studio.recipe.rotation + 90) % 360 } label: { Image(systemName: "rotate.right") }.help("Turn 90° right")
                 Button { studio.recipe.flipHorizontal.toggle() } label: { Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right") }.help("Mirror")
                 Spacer()
-                Text("\(studio.recipe.rotation)°").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
+                if studio.solution != nil {
+                    Button { studio.northUp() } label: { Label("North up", systemImage: "location.north.line") }
+                        .help("Turn the picture so celestial north points up, from the plate solution")
+                }
             }
-            Text("Crop").font(.caption.weight(.semibold))
-            SliderRow(label: "Left", value: binding(0), range: 0...0.45)
-            SliderRow(label: "Right", value: binding(1), range: 0...0.45)
-            SliderRow(label: "Top", value: binding(2), range: 0...0.45)
-            SliderRow(label: "Bottom", value: binding(3), range: 0...0.45)
-            Button("Clear crop") { margins = [0, 0, 0, 0]; apply() }.buttonStyle(.borderless).font(.caption)
+            .buttonStyle(.bordered)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Rotate").font(.caption.weight(.semibold))
+                    Spacer()
+                    TextField("0", text: $angleText)
+                        .textFieldStyle(.roundedBorder).frame(width: 64).multilineTextAlignment(.trailing).font(.caption.monospacedDigit())
+                        .onSubmit { if let v = Double(angleText.replacingOccurrences(of: "°", with: "")) { studio.visualAngle = StudioModel.wrap(v) }; syncText() }
+                    Text("°").font(.caption)
+                    Button { studio.visualAngle = 0 } label: { Image(systemName: "arrow.uturn.backward") }
+                        .buttonStyle(.borderless).help("Back to 0°").disabled(studio.recipe.angle == 0)
+                }
+                Slider(value: Binding(get: { studio.visualAngle }, set: { studio.visualAngle = $0 }), in: -180...180) { editing in
+                    studio.straightening = editing
+                }
+                HStack(spacing: 4) {
+                    ForEach([-1.0, -0.1, 0.1, 1.0], id: \.self) { d in
+                        Button(String(format: "%+g°", d)) { studio.visualAngle = StudioModel.wrap(studio.visualAngle + d) }
+                            .font(.caption.monospacedDigit())
+                    }
+                }.buttonStyle(.bordered).controlSize(.small)
+                Text("Any angle, all the way round. The crop shrinks to keep the turned corners out.")
+                    .font(.caption2).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+            HStack {
+                Text("Crop").font(.caption.weight(.semibold))
+                Spacer()
+                Text(cropSummary).font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
+            }
+            HStack {
+                Picker("Shape", selection: $shape) { ForEach(Shape.allCases) { Text($0.rawValue).tag($0) } }
+                    .labelsHidden().frame(width: 110)
+                    .onChange(of: shape) { applyShape() }
+                Button { portrait.toggle(); applyShape() } label: { Image(systemName: portrait ? "rectangle.portrait" : "rectangle") }
+                    .help("Portrait / landscape").disabled(shape.ratio == nil || shape == .square)
+                Spacer()
+                if studio.cropEditing {
+                    Button("Done") { studio.commitCrop() }.buttonStyle(.borderedProminent)
+                } else {
+                    Button { studio.cropEditing = true } label: { Label("Crop on image", systemImage: "crop") }.buttonStyle(.borderedProminent)
+                }
+            }
+            if studio.cropEditing {
+                HStack {
+                    Button("Reset") { studio.resetCrop() }
+                    Button("Cancel") { studio.cancelCrop() }
+                }.buttonStyle(.bordered).controlSize(.small)
+            } else if studio.recipe.crop != nil {
+                Button("Remove crop") {
+                    studio.recipe.crop = studio.recipe.angle == 0 ? nil
+                        : Straighten.inscribed(width: studio.masterSize.0, height: studio.masterSize.1, degrees: studio.recipe.angle)
+                }.buttonStyle(.borderless).font(.caption)
+            }
         }
-        .onAppear(perform: readBack)
+        .onAppear(perform: syncText)
+        .onChange(of: studio.recipe.angle) { syncText() }
+        .onChange(of: studio.recipe.flipHorizontal) { syncText() }
     }
 
-    func binding(_ i: Int) -> Binding<Float> {
-        Binding(get: { margins[i] }, set: { margins[i] = $0; apply() })
+    var cropSummary: String {
+        let c = (studio.cropEditing ? studio.cropDraft : studio.recipe.crop)
+        guard let c else { return "none" }
+        return "\(c.width) × \(c.height)"
     }
 
-    func readBack() {
-        let (w, h) = studio.masterSize
-        guard w > 0, let c = studio.recipe.crop else { return }
-        margins = [Float(c.x) / Float(w), Float(w - c.x - c.width) / Float(w),
-                   Float(h - c.y - c.height) / Float(h), Float(c.y) / Float(h)]
-    }
+    func syncText() { angleText = String(format: "%.2f", studio.visualAngle) }
 
-    func apply() {
-        let (w, h) = studio.masterSize
-        guard w > 0 else { return }
-        if margins.allSatisfy({ $0 == 0 }) { studio.recipe.crop = nil; return }
-        // "Top" in display = high row numbers in file order.
-        let x = Int(Float(w) * margins[0]), right = Int(Float(w) * margins[1])
-        let bottom = Int(Float(h) * margins[3]), top = Int(Float(h) * margins[2])
-        studio.recipe.crop = PixelRect(x: x, y: bottom, width: max(16, w - x - right), height: max(16, h - top - bottom))
+    func applyShape() {
+        if !studio.cropEditing { studio.cropEditing = true }
+        let full = studio.displayFullSize
+        var a: Double? = shape == .original ? Double(full.width / full.height) : shape.ratio
+        if let r = a, shape != .original, portrait == (r > 1) { a = 1 / r }
+        studio.applyAspect(a)
     }
 }
 
@@ -54,19 +114,25 @@ struct BackgroundTool: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Removes light pollution, moonlight and vignetting by fitting a smooth surface to the sky between stars and nebulae.")
                 .font(.caption).foregroundStyle(Theme.muted)
-            Picker("Model", selection: $recipe.background.degree) {
-                Text("Gentle").tag(1); Text("Normal").tag(2); Text("Strong").tag(3); Text("Very strong").tag(4)
-            }.pickerStyle(.segmented).disabled(recipe.background.autoDegree)
-            Toggle("Pick the model automatically", isOn: $recipe.background.autoDegree)
-                .font(.caption)
-                .help("Cross-validates degrees 1–4 against your own sky samples. Past the point where a surface can describe the sky it starts describing the nebula, and subtracting that puts a gradient back — which is what the fixed high settings used to do.")
-            Stepper("Sample grid: \(recipe.background.gridSize)", value: $recipe.background.gridSize, in: 6...32, step: 2).font(.caption)
+            Picker("Shape", selection: $recipe.background.smooth) {
+                Text("Polynomial").tag(false); Text("Smooth (complex skies)").tag(true)
+            }.pickerStyle(.segmented)
+                .help("Smooth fits a free-form surface that can follow a light-pollution dome or uneven vignetting, which a polynomial can't, while still steering round nebulae.")
+            if !recipe.background.smooth {
+                Picker("Model", selection: $recipe.background.degree) {
+                    Text("Gentle").tag(1); Text("Normal").tag(2); Text("Strong").tag(3); Text("Very strong").tag(4)
+                }.pickerStyle(.segmented).disabled(recipe.background.autoDegree)
+                Toggle("Pick the model automatically", isOn: $recipe.background.autoDegree)
+                    .font(.caption)
+                    .help("Cross-validates degrees 1–4 against your own sky samples. Past the point where a surface can describe the sky it starts describing the nebula, and subtracting that puts a gradient back — which is what the fixed high settings used to do.")
+                Stepper("Sample grid: \(recipe.background.gridSize)", value: $recipe.background.gridSize, in: 6...32, step: 2).font(.caption)
+            }
             SliderRow(label: "Nebula protection", value: $recipe.background.tolerance, range: 0.3...3)
                 .help("How far a sample may sit from the surface before it is thrown out. Samples are also re-weighted robustly, so a few that survive cannot drag the surface.")
             Picker("Correction", selection: $recipe.background.subtract) { Text("Subtract (gradients)").tag(true); Text("Divide (vignetting)").tag(false) }
                 .pickerStyle(.radioGroup).font(.caption)
             if samples > 0 {
-                Text("\(samples) sky samples used · degree \(degreeUsed) surface")
+                Text("\(samples) sky samples used · " + (degreeUsed == 0 ? "smooth surface" : "degree \(degreeUsed) surface"))
                     .font(.caption2).foregroundStyle(Theme.faint)
             }
         }

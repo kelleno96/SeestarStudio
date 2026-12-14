@@ -30,6 +30,7 @@ struct LiveView: View {
                         .frame(width: 380)
                         CameraCard()
                     }
+                    FlatsCard()
                 }
                 LogCard()
             }
@@ -282,6 +283,103 @@ private struct CameraCard: View {
         }
         .card()
     }
+}
+
+// MARK: Flats
+
+private struct FlatsCard: View {
+    @Environment(AppModel.self) private var model
+    @AppStorage("flatsLP") private var lp = true
+    @AppStorage("flatsIR") private var ir = true
+    @AppStorage("flatsFrames") private var frames = 24
+    @State private var existing: [FlatInfo] = []
+
+    var body: some View {
+        let live = model.live
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Flat frames").font(.headline)
+                Spacer()
+                if live.capturingFlats {
+                    Button("Cancel") { live.cancelFlats() }
+                } else {
+                    Button { start() } label: { Label("Point up & capture flats", systemImage: "iphone.gen3") }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(live.busy != nil || !(lp || ir))
+                }
+            }
+            Text("Corrects the vignetting, dust and banding the Seestar removes from its own frames but not from Alpaca ones. The scope points straight up; lay your phone face-down on the lens, its screen showing plain white at full brightness (turn off Auto-Lock, Auto-Brightness, True Tone and Night Shift). A layer of thin white cloth between them evens out the light. It starts by itself when it sees the screen, and chimes when the phone can come off.")
+                .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 16) {
+                Toggle("LP", isOn: $lp)
+                Toggle("IR-cut", isOn: $ir)
+                Stepper("\(frames) frames each", value: $frames, in: 8...60, step: 4)
+            }
+            .disabled(live.capturingFlats)
+            .font(.callout)
+            status(live)
+            if !live.flatNotes.isEmpty {
+                ForEach(live.flatNotes, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(Theme.warm) }
+            }
+            if !existing.isEmpty {
+                Divider()
+                Text("In the library").font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
+                ForEach(existing) { f in
+                    HStack {
+                        Text(f.filter == "IRCUT" ? "IR-cut" : f.filter).frame(width: 50, alignment: .leading)
+                        Text(f.date.formatted(date: .abbreviated, time: .shortened))
+                        Text(String(format: "· %d × %.3f s", f.frames, f.exposure)).foregroundStyle(Theme.muted)
+                        if let fp = f.focus { Text("· focus \(fp)").foregroundStyle(Theme.muted) }
+                        Spacer()
+                        Button { NSWorkspace.shared.activateFileViewerSelecting([f.url]) } label: { Image(systemName: "magnifyingglass") }
+                            .buttonStyle(.borderless).help("Show in Finder")
+                    }.font(.caption)
+                }
+            }
+        }
+        .card()
+        .onAppear(perform: reload)
+        .onChange(of: live.flatsSaved) { reload() }
+    }
+
+    @ViewBuilder func status(_ live: LiveModel) -> some View {
+        switch live.flatStep {
+        case .idle: EmptyView()
+        case .pointing: step("Pointing the tube straight up…", busy: true)
+        case .waiting: step("Waiting for the phone — lay it on the lens, white screen, full brightness", busy: true, tint: Theme.accent)
+        case .metering(let f): step("Finding the exposure for \(f)…", busy: true)
+        case .shooting(let f, let d, let t):
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: Double(d), total: Double(t))
+                Text("\(f) flats: \(d) of \(t) — keep the phone still").font(.caption).foregroundStyle(Theme.muted)
+            }
+        case .removePanel(let d, let t):
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Take the phone off the lens", systemImage: "hand.raised.fill").font(.title3.weight(.semibold)).foregroundStyle(Theme.warm)
+                ProgressView(value: Double(d), total: Double(max(1, t)))
+                Text("Dark flats through the scope's dark filter: \(d) of \(t)").font(.caption).foregroundStyle(Theme.muted)
+            }
+        case .done: step("Done — new master flats saved. Stacks use them from now on.", busy: false, tint: Theme.good)
+        case .failed(let m): step(m, busy: false, tint: Theme.bad)
+        }
+    }
+
+    func step(_ text: String, busy: Bool, tint: Color? = nil) -> some View {
+        HStack(spacing: 8) {
+            if busy { ProgressView().controlSize(.small) }
+            Text(text).font(.callout).foregroundStyle(tint ?? Theme.muted).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    func start() {
+        var o = FlatCapture.Options()
+        o.filters = (lp ? ["LP"] : []) + (ir ? ["IR"] : [])
+        o.frames = frames
+        o.darkFrames = max(8, frames * 2 / 3)
+        model.live.captureFlats(options: o, flatsDir: model.library.flatsDir)
+    }
+
+    func reload() { existing = model.library.flats() }
 }
 
 // MARK: Log

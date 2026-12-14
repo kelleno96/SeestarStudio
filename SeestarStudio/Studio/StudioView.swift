@@ -20,8 +20,10 @@ struct StudioView: View {
                 } else if let e = studio.error, studio.rendered == nil {
                     EmptyState(icon: "exclamationmark.triangle", title: "Couldn't open this image", message: e)
                 } else {
-                    ZoomableImage(image: studio.rendered, before: studio.before, split: studio.compare ? studio.split : nil,
-                                  annotations: studio.annotations, showAnnotations: studio.showAnnotations)
+                    ZoomableImage(image: studio.rendered, before: studio.before, split: studio.compare && !studio.cropEditing ? studio.split : nil,
+                                  annotations: studio.annotations, showAnnotations: studio.showAnnotations,
+                                  previewRotation: studio.previewRotation, showGrid: studio.straightening,
+                                  crop: studio.cropOverlay)
                 }
                 VStack {
                     Spacer()
@@ -29,7 +31,15 @@ struct StudioView: View {
                         if studio.rendering { HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Rendering").font(.caption) }.padding(8).background(.ultraThinMaterial, in: Capsule()) }
                         if let p = studio.exportProgress { HStack(spacing: 6) { ProgressView().controlSize(.small); Text(p).font(.caption) }.padding(8).background(.ultraThinMaterial, in: Capsule()) }
                         Spacer()
-                        if studio.compare {
+                        if studio.cropEditing {
+                            HStack(spacing: 10) {
+                                Text("Drag the edges or corners · drag inside to move · drag outside for a new crop").font(.caption).foregroundStyle(.secondary)
+                                Button("Reset") { studio.resetCrop() }
+                                Button("Cancel") { studio.cancelCrop() }.keyboardShortcut(.cancelAction)
+                                Button("Done") { studio.commitCrop() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                            }
+                            .padding(8).background(.ultraThinMaterial, in: Capsule())
+                        } else if studio.compare {
                             HStack { Text("Before").font(.caption); Slider(value: $studio.split, in: 0...1).frame(width: 200); Text("After").font(.caption) }
                                 .padding(8).background(.ultraThinMaterial, in: Capsule())
                         }

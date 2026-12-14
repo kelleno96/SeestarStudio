@@ -12,9 +12,22 @@ public enum CombineMode: String, Codable, CaseIterable, Sendable, Identifiable {
         case .haRGB: return "Keeps the natural colour and stars of the IR-cut stack, and adds the hydrogen-alpha nebula signal from the LP stack's red channel wherever it is brighter."
         case .lpLuminance: return "Uses the LP stack's clean nebula brightness as the detail layer and the IR-cut stack for colour."
         case .bicolor: return "False-colour narrowband from the LP stack alone: hydrogen-alpha → red, oxygen-III → teal."
-        case .lpRed: return "Red comes from the LP stack (hydrogen-alpha nebula, low light pollution); green and blue come from the IR-cut stack. Strength blends from the IR-cut red (0) to all LP (1)."
+        case .lpRed: return "Red comes from the LP stack (hydrogen-alpha nebula, low light pollution); green and blue come from the IR-cut stack."
         }
     }
+
+    /// What the strength slider does in this mode, in plain words.
+    public var strengthHelp: String {
+        switch self {
+        case .haRGB: return "How much of the LP stack's hydrogen-alpha is added where it's brighter than the IR-cut red: 0 = IR-cut alone, 1 = the full difference, above 1 = exaggerated (redder, brighter nebula)."
+        case .lpLuminance: return "How far the brightness moves to the LP stack's: 0 = IR-cut alone, 1 = brightness entirely from LP (colour stays from IR-cut)."
+        case .bicolor: return "How much hydrogen-alpha leaks into green: higher gives warmer, yellower nebulae."
+        case .lpRed: return "How much of the red channel comes from LP: 0 = IR-cut red, 1 = all LP red."
+        }
+    }
+
+    /// The slider's useful range: only Ha-boosted RGB can go past 1 (the others stop at "all LP").
+    public var strengthRange: ClosedRange<Float> { self == .haRGB ? 0...1.5 : 0...1 }
 }
 
 public struct CombineOptions: Codable, Hashable, Sendable {

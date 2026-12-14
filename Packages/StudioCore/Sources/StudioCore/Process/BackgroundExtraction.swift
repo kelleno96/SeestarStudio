@@ -18,9 +18,13 @@ public struct BackgroundOptions: Codable, Hashable, Sendable {
     /// The fixed high degrees are a trap: past the point where the surface can describe the sky it
     /// starts describing the nebula, and subtracting that puts a gradient *back* (see `BackgroundExtraction`).
     public var autoDegree = false
+    /// A smooth free-form surface (`SkyFlattening.run`) instead of a polynomial: for skies a polynomial can't
+    /// describe — a light-pollution dome, uneven vignetting, a gradient that turns. Uses its own sample grid
+    /// (manual samples, degree and grid size don't apply); `tolerance` and `subtract` still do.
+    public var smooth = false
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case degree, gridSize, tolerance, subtract, manualSamples, useAutomatic, autoDegree }
+    enum CodingKeys: String, CodingKey { case degree, gridSize, tolerance, subtract, manualSamples, useAutomatic, autoDegree, smooth }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         degree = try c.decodeIfPresent(Int.self, forKey: .degree) ?? 2
@@ -30,6 +34,7 @@ public struct BackgroundOptions: Codable, Hashable, Sendable {
         manualSamples = try c.decodeIfPresent([BackgroundSample].self, forKey: .manualSamples) ?? []
         useAutomatic = try c.decodeIfPresent(Bool.self, forKey: .useAutomatic) ?? true
         autoDegree = try c.decodeIfPresent(Bool.self, forKey: .autoDegree) ?? false
+        smooth = try c.decodeIfPresent(Bool.self, forKey: .smooth) ?? false
     }
 }
 
@@ -63,7 +68,7 @@ public enum BackgroundExtraction {
     /// Sky level left standing after the model is subtracted, as a fraction of the fitted sky.
     /// Zero would be a truly black sky; 0.15 keeps a little headroom above the noise so the stretch's
     /// shadow clip does not eat the top of the sky distribution.
-    static let pedestalFraction: Float = 0.15
+    public static let pedestalFraction: Float = 0.15
 
     /// Fast, automatic version used for previews.
     public static func quick(_ img: Image) -> Image {
@@ -72,6 +77,10 @@ public enum BackgroundExtraction {
     }
 
     public static func run(_ img: Image, options o: BackgroundOptions) -> BackgroundResult {
+        if o.smooth {
+            let r = SkyFlattening.run(img, tolerance: Double(o.tolerance), divide: !o.subtract)
+            return BackgroundResult(corrected: r.corrected, model: r.model, samples: r.samples, degree: 0)
+        }
         let w = img.width, h = img.height
         let lum = img.luminance()
         let box = max(5, min(w, h) / 60)    // half-size of a sample box in pixels
