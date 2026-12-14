@@ -15,7 +15,7 @@ final class PlanRunner {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .byTarget: "By target (LP for nebulae)"
+            case .byTarget: "By target (each target's own filter)"
             case .current: "Leave as is"
             case .ircut: "IR-cut"
             case .lp: "LP (light pollution)"
@@ -64,6 +64,8 @@ final class PlanRunner {
     private var currentPanel: Int?
     /// The sub length each target has been shot at, so a change mid-night is worth saying out loud.
     private var subLengths: [String: Double] = [:]
+    /// Minutes each target has been imaged through LP this run, for targets that split LP then IR-cut.
+    private(set) var lpMinutesShot: [String: Double] = [:]
     /// Noon of the night being run: a target's sub-length stretches are counted from it, like its set times.
     private var runNoon: Date?
     /// How long each mosaic panel is shot before moving to the next; panels take turns all night.
@@ -78,7 +80,7 @@ final class PlanRunner {
     /// The filter the run wants at a given moment (nil = leave whatever is in).
     func wantedFilter(at d: Date, target: PlanTarget? = nil) -> String? {
         switch settings.filterMode {
-        case .byTarget: target?.filter ?? "IR"
+        case .byTarget: target.map { $0.filter(minutesShotLP: lpMinutesShot[$0.name] ?? 0) ?? "IR" } ?? "IR"
         case .current: nil
         case .ircut: "IR"
         case .lp: "LP"
@@ -91,6 +93,15 @@ final class PlanRunner {
     func exposureSeconds(for target: String?, at d: Date = Date()) -> Double {
         let noon = runNoon ?? TimeSlot.noon(of: d)
         return SubLength.pick(target.flatMap { runTargets[$0]?.exposureSegments }, at: d, noon: noon, fallback: settings.exposure)
+    }
+
+    /// Most time a set of darks may take, in minutes of exposure: with long subs it shoots fewer frames
+    /// (300 s subs → 2 darks) rather than parking the night for most of an hour.
+    static let darkMinutesMax: Double = 10
+
+    /// How many darks a set takes: `darkFrames`, or fewer when that would run past `darkMinutesMax`.
+    var darkCount: Int {
+        min(settings.darkFrames, max(1, Int(Self.darkMinutesMax * 60 / max(1, settings.exposure) + 1e-9)))
     }
 
     /// Temperature range your darks cover at the run's gain.
@@ -127,7 +138,7 @@ final class PlanRunner {
         state = .running; started = Date(); framesSaved = 0; framesByTarget = [:]; currentTarget = nil
         stacks = [:]; stackPreview = nil; stackTarget = nil; stackFrames = 0; stackRejected = 0; stackSeconds = 0
         darksWanted = nil; takingDarks = nil; filterIndex = nil; filterName = nil
-        runNoon = TimeSlot.noon(of: plan.start); subLengths = [:]
+        runNoon = TimeSlot.noon(of: plan.start); subLengths = [:]; lpMinutesShot = [:]
         refreshDarks()
         closeWhenStopped = true
         // Keep the Mac awake all night; a sleeping Mac can't close the arm.
@@ -264,6 +275,13 @@ final class PlanRunner {
                 continue
             }
             activity = "\(block.target)\(filterName.map { " (\($0))" } ?? ""): exposing \(sub.formatted()) s (frame \(framesByTarget[block.target, default: 0] + 1))"
+            let shotStart = Date(), throughLP = filterName == "LP"
+            // Time on a target through LP counts towards its LP length (exposure and download, not slews).
+            defer {
+                if throughLP, runTargets[block.target]?.splitsFilters == true {
+                    lpMinutesShot[block.target, default: 0] += Date().timeIntervalSince(shotStart) / 60
+                }
+            }
             do {
                 let e = try await rig.expose(.telephoto, seconds: sub, gain: settings.gain, object: block.target)
                 consecutiveFailures = 0
@@ -295,8 +313,8 @@ final class PlanRunner {
     /// Shoot a master dark at the run's exposure and gain through the built-in dark filter (the arm stays put).
     private func takeDarks(_ rig: SeestarRig, temperature t: Double) async throws {
         let range = darkRange.map { String(format: "%.1f–%.1f °C", $0.lowerBound, $0.upperBound) } ?? "none yet"
-        live.note(String(format: "Sensor at %.1f °C; your gain-%d darks cover %@ — taking %d darks", t, settings.gain, range, settings.darkFrames))
-        let n = settings.darkFrames
+        live.note(String(format: "Sensor at %.1f °C; your gain-%d darks cover %@ — taking %d darks", t, settings.gain, range, darkCount))
+        let n = darkCount
         takingDarks = (0, n)
         activity = "Taking darks (0 of \(n))"
         defer { takingDarks = nil; darksWanted = nil }

@@ -33,6 +33,10 @@ struct ObjectInspector: View {
     var onClearSlots: () -> Void = {}
     /// This target's sub-length stretches, as a whole replacement list (empty = the run's sub length all night).
     var onSegments: ([ExposureSegment]) -> Void = { _ in }
+    /// One filter all night ("LP" or "IR").
+    var onFilter: (String) -> Void = { _ in }
+    /// LP for so many minutes, then IR-cut (IR-cut minutes nil = whatever is left of its time).
+    var onFilterSplit: (Double, Double?) -> Void = { _, _ in }
 
     var equatorial: Bool { model.live.equatorialMount }
     /// The run's own sub length, so the stretches are shown against what they change.
@@ -77,6 +81,8 @@ struct ObjectInspector: View {
                 if let plan, item.planned || item.pick != nil {
                     WhenSection(name: item.name, slots: item.pick?.slots ?? [], plan: plan, time: time,
                                 onSlot: onSlot, onClear: onClearSlots)
+                    FilterSection(target: item.pick, suggested: item.info?.filter, plan: plan,
+                                  runMode: model.runner.settings.filterMode, onFilter: onFilter, onSplit: onFilterSplit)
                     SubLengthSection(segments: item.pick?.exposureSegments ?? [], plan: plan, runExposure: runExposure,
                                      onChange: onSegments)
                 }
@@ -379,9 +385,11 @@ struct SubLengthSection: View {
                     DatePicker("From", selection: edge(i, start: true), displayedComponents: .hourAndMinute).labelsHidden()
                     Text("–").foregroundStyle(Theme.muted)
                     DatePicker("To", selection: edge(i, start: false), displayedComponents: .hourAndMinute).labelsHidden()
-                    Stepper(value: seconds(i), in: 1...600, step: 1) {
+                    Stepper {
                         Text("\(Int(segments[i].seconds)) s subs").font(.caption.monospacedDigit())
-                    }.fixedSize()
+                    } onIncrement: { setSeconds(i, SubLength.step(segments[i].seconds, up: true)) }
+                      onDecrement: { setSeconds(i, SubLength.step(segments[i].seconds, up: false)) }
+                    .fixedSize()
                     Spacer()
                     Button { remove(i) } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(Theme.faint).help("Remove this stretch")
@@ -415,12 +423,10 @@ struct SubLengthSection: View {
         })
     }
 
-    func seconds(_ i: Int) -> Binding<Double> {
-        Binding(get: { segments[i].seconds }, set: { v in
-            var all = segments
-            all[i].seconds = min(600, max(1, v.rounded()))
-            onChange(all)
-        })
+    func setSeconds(_ i: Int, _ v: Double) {
+        var all = segments
+        all[i].seconds = min(SubLength.maxSeconds, max(1, v.rounded()))
+        onChange(all)
     }
 
     func remove(_ i: Int) { onChange(segments.enumerated().filter { $0.offset != i }.map(\.element)) }
@@ -431,5 +437,78 @@ struct SubLengthSection: View {
         var from = segments.map(\.to).max() ?? (plan.start.timeIntervalSince(noon) / 60)
         from = min(max(from, night.from), night.to - 10)
         onChange(ExposureSegment.normalized(segments + [ExposureSegment(from: from, to: min(night.to, from + 60), seconds: runExposure)]))
+    }
+}
+
+/// Which filter it's shot through: LP or IR-cut all night, or LP for a set time and then IR-cut.
+struct FilterSection: View {
+    let target: PlanTarget?
+    /// The catalogue's choice for the object, when the target hasn't one of its own.
+    let suggested: String?
+    let plan: NightPlan
+    let runMode: PlanRunner.FilterMode
+    var onFilter: (String) -> Void
+    var onSplit: (Double, Double?) -> Void
+
+    var lp: Double? { target?.splitsFilters == true ? target?.lpMinutes : nil }
+    var hasSetTimes: Bool { target?.hasSetTimes ?? false }
+    /// Its imaging time: its set times if it has any, else the time you want on it.
+    var total: Double {
+        if let t = target, t.hasSetTimes { return (t.slots ?? []).reduce(0) { $0 + $1.minutes } }
+        return target?.wantedMinutes ?? 120
+    }
+    var scheduled: Double { plan.blocks.filter { $0.target == target?.name }.reduce(0) { $0 + $1.minutes } }
+
+    var choice: Binding<String> {
+        Binding(get: { lp != nil ? "split" : (target?.filter ?? suggested ?? "IR") }, set: { v in
+            if v == "split" {
+                // Start from an even split of its time, in quarter hours.
+                let half = max(15, (total / 2 / 15).rounded() * 15)
+                onSplit(half, hasSetTimes ? nil : max(0, total - half))
+            } else { onFilter(v) }
+        })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            PlanLabel("Filter")
+            Picker("Filter", selection: choice) {
+                Text("LP").tag("LP")
+                Text("IR-cut").tag("IR")
+                Text("LP, then IR-cut").tag("split")
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            if let lp {
+                let ir = max(0, total - lp)
+                HStack(spacing: 14) {
+                    Stepper(value: Binding(get: { lp }, set: { onSplit($0, hasSetTimes ? nil : ir) }), in: 15...720, step: 15) {
+                        Text("LP \(Fmt.hm(lp))").font(.callout.monospacedDigit())
+                    }.fixedSize()
+                    if hasSetTimes {
+                        Text(ir > 0 ? "then IR-cut \(Fmt.hm(ir))" : "IR-cut: none (LP fills its set times)")
+                            .font(.callout.monospacedDigit()).foregroundStyle(Theme.muted)
+                    } else {
+                        Stepper(value: Binding(get: { ir }, set: { onSplit(lp, $0) }), in: 0...720, step: 15) {
+                            Text("then IR-cut \(ir > 0 ? Fmt.hm(ir) : "0m")").font(.callout.monospacedDigit())
+                        }.fixedSize()
+                    }
+                }
+                Text(note(lp: lp))
+                    .font(.caption2).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
+            }
+            if runMode != .byTarget {
+                Text("The run's Filter is set to “\(runMode.label)”, which overrides this. Choose “By target” in Run the plan to use it.")
+                    .font(.caption2).foregroundStyle(Theme.warm).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    func note(lp: Double) -> String {
+        var s = "LP comes first; the time counts while it's exposing on this target, so slews and other targets don't use it up."
+        if !hasSetTimes { s += " Its wanted time is LP + IR-cut." }
+        if scheduled > 0, scheduled + 1 < total {
+            s += " Only \(Fmt.hm(scheduled)) is scheduled tonight\(scheduled <= lp ? ", all of it LP" : "")."
+        }
+        return s
     }
 }

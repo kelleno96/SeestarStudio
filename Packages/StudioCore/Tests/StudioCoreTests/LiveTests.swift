@@ -684,3 +684,33 @@ final class CameraFieldTests: XCTestCase {
         XCTAssertEqual(f.layout().count, 4)
     }
 }
+
+final class FilterSplitTests: XCTestCase {
+    func testLPThenIRCut() {
+        var t = PlanTarget(name: "M42", coord: SkyCoord(ra: 83.8, dec: -5.4), filter: "LP")
+        XCTAssertFalse(t.splitsFilters)
+        XCTAssertEqual(t.filter(minutesShotLP: 500), "LP")       // no split: its own filter all night
+        t.lpMinutes = 90
+        XCTAssertTrue(t.splitsFilters)
+        XCTAssertEqual(t.filter(minutesShotLP: 0), "LP")
+        XCTAssertEqual(t.filter(minutesShotLP: 89.9), "LP")
+        XCTAssertEqual(t.filter(minutesShotLP: 90), "IR")
+    }
+
+    func testOldPlansDecodeWithoutASplit() throws {
+        let json = #"{"name":"M31","coord":{"ra":10.7,"dec":41.3},"wantedMinutes":120,"filter":"IR"}"#
+        let t = try JSONDecoder().decode(PlanTarget.self, from: Data(json.utf8))
+        XCTAssertNil(t.lpMinutes)
+        XCTAssertEqual(t.filter(minutesShotLP: 0), "IR")
+    }
+
+    func testSubLengthLadderReachesFiveMinutes() {
+        XCTAssertEqual(SubLength.step(60, up: true), 75)
+        XCTAssertEqual(SubLength.step(270, up: true), 300)
+        XCTAssertEqual(SubLength.step(300, up: true), 300)          // the top
+        XCTAssertEqual(SubLength.step(17, up: true), 20)            // between stops
+        XCTAssertEqual(SubLength.step(17, up: false), 15)
+        XCTAssertEqual(SubLength.step(2, up: false, in: 2...300), 2)
+        XCTAssertEqual(SubLength.step(400, up: false), 300)         // above the top comes back into range
+    }
+}

@@ -300,7 +300,9 @@ struct SkyPlanView: View {
                                 onFraming: { setFraming(item, $0) },
                                 onSlot: { a, b, keep in planner.changeSlot(item.name, from: a, to: b, keepPlanned: keep) },
                                 onClearSlots: { planner.clearSlots(item.name) },
-                                onSegments: { planner.setExposureSegments(item.name, $0) })
+                                onSegments: { planner.setExposureSegments(item.name, $0) },
+                                onFilter: { planner.setFilter(item.name, filter: $0) },
+                                onFilterSplit: { planner.setFilterSplit(item.name, lpMinutes: $0, irMinutes: $1) })
                     .id(item.name)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
@@ -551,8 +553,12 @@ private struct RunPlanCard: View {
                 }
             } else {
                 HStack(spacing: 16) {
-                    Stepper(value: $runner.settings.exposure, in: 2...60, step: 1) {
+                    Stepper {
                         Text("Sub length \(Int(runner.settings.exposure)) s")
+                    } onIncrement: {
+                        runner.settings.exposure = SubLength.step(runner.settings.exposure, up: true, in: 2...SubLength.maxSeconds)
+                    } onDecrement: {
+                        runner.settings.exposure = SubLength.step(runner.settings.exposure, up: false, in: 2...SubLength.maxSeconds)
                     }.fixedSize()
                     Stepper(value: $runner.settings.gain, in: 0...300, step: 10) {
                         Text("Gain \(runner.settings.gain)")
@@ -618,11 +624,11 @@ private struct RunPlanCard: View {
         let now = model.live.status?.sensorTemperature
         let nowText = now.map { String(format: " Sensor now %.1f °C.", $0) } ?? ""
         guard let range = r.darkRange else {
-            return "No darks at gain \(r.settings.gain) yet — it'll shoot \(r.settings.darkFrames) (about \(Int(Double(r.settings.darkFrames) * (r.settings.exposure + 8) / 60) + 1) min) after the first frame." + nowText
+            return "No darks at gain \(r.settings.gain) yet — it'll shoot \(r.darkCount) (about \(Int(Double(r.darkCount) * (r.settings.exposure + 8) / 60) + 1) min) after the first frame." + nowText
         }
         return String(format: "Your gain-%d darks cover %.1f–%.1f °C; it shoots %d more (about %d min, arm stays put) if the sensor goes over 1° outside that.",
-                      r.settings.gain, range.lowerBound, range.upperBound, r.settings.darkFrames,
-                      Int(Double(r.settings.darkFrames) * (r.settings.exposure + 8) / 60) + 1) + nowText
+                      r.settings.gain, range.lowerBound, range.upperBound, r.darkCount,
+                      Int(Double(r.darkCount) * (r.settings.exposure + 8) / 60) + 1) + nowText
     }
 
     var canStart: Bool { model.live.isConnected && model.live.busy == nil && !model.live.surveying && !targets.isEmpty }

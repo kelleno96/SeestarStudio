@@ -197,7 +197,7 @@ final class AgentTools {
             "wanted_minutes": Int(pt.wantedMinutes),
             "scheduled_minutes": Int(blocks.reduce(0) { $0 + $1.minutes }),
             "scheduled": blocks.map { "\(t($0.start))–\(t($0.end))" },
-            "filter": filterLabel(pt.filter),
+            "filter": pt.splitsFilters ? "LP for \(Int(pt.lpMinutes ?? 0)) min, then IR-cut" : filterLabel(pt.filter),
             "timing": pt.hasSetTimes ? "set by the user: imaged only at these times" : "chosen by the planner",
         ]
         if pt.hasSetTimes, let noon = plan.noon {
@@ -319,6 +319,8 @@ final class AgentTools {
             Tool(name: "update_plan_target", title: "Change a plan target",
                  description: """
                  Change a target's wanted time, filter, when it's imaged, its sub lengths, or framing (adds it to the user's picks if it was an app suggestion). \
+                 lp_minutes splits the filters: LP for that many minutes of its imaging time, then IR-cut for the rest; with ir_minutes too \
+                 (and no set times) the wanted time becomes LP + IR-cut. filter sets one filter all night and ends a split. \
                  times = the exact times to image it, replacing any set before (e.g. ["22:30-23:45", "02:00-03:00"] to come back to it later); \
                  with times set it's imaged only then, any other target's set times there give way, and the planner fills the rest of \
                  the night around them. planner_chooses_times hands timing back to the planner (wanted_minutes then applies). \
@@ -333,6 +335,8 @@ final class AgentTools {
                     "name": nameProp,
                     "wanted_minutes": ["type": "number"],
                     "filter": ["type": "string", "enum": ["LP", "IR"]],
+                    "lp_minutes": ["type": "number", "minimum": 5, "description": "LP first for this many minutes, then IR-cut."],
+                    "ir_minutes": ["type": "number", "minimum": 0, "description": "With lp_minutes: IR-cut minutes after the LP (sets wanted time = LP + IR-cut unless it has set times)."],
                     "times": ["type": "array", "items": ["type": "string", "description": "HH:MM-HH:MM, local 24-hour"],
                               "description": "Exact times to image it tonight."],
                     "planner_chooses_times": ["type": "boolean"],
@@ -342,7 +346,7 @@ final class AgentTools {
                                               "properties": [
                                                   "from": ["type": "string", "description": "Start of the stretch, local 24-hour HH:MM."],
                                                   "to": ["type": "string", "description": "End of the stretch, HH:MM (after midnight = 01:30)."],
-                                                  "seconds": ["type": "number", "minimum": 1, "maximum": 600, "description": "Sub length in seconds."],
+                                                  "seconds": ["type": "number", "minimum": 1, "maximum": 300, "description": "Sub length in seconds (up to 5 minutes)."],
                                               ],
                                               "required": ["from", "to", "seconds"]]],
                     "clear_sub_lengths": ["type": "boolean", "description": "Back to the run's sub length all night."],
@@ -626,6 +630,8 @@ final class AgentTools {
         plan.keep(pn)
         if let w = number(a, "wanted_minutes") { plan.setWanted(pn, minutes: max(10, w)) }
         if let f = string(a, "filter") { plan.setFilter(pn, filter: f.uppercased()) }
+        if let lp = number(a, "lp_minutes") { plan.setFilterSplit(pn, lpMinutes: lp, irMinutes: number(a, "ir_minutes")) }
+        else if number(a, "ir_minutes") != nil { throw ToolError("ir_minutes goes with lp_minutes.") }
         if bool(a, "planner_chooses_times") == true { plan.clearSlots(pn) }
         if let times = a["times"] as? [String] {
             guard let noon = plan.noon else { throw ToolError("No plan yet.") }
@@ -647,8 +653,8 @@ final class AgentTools {
                 do { f = try parseTime(from, n); e = try parseTime(to, n) } catch {
                     throw ToolError("sub_lengths[\(i)]: \(error.localizedDescription)")
                 }
-                guard let sec = number(s, "seconds"), (1...600).contains(sec) else {
-                    throw ToolError("sub_lengths[\(i)]: “seconds” must be between 1 and 600.")
+                guard let sec = number(s, "seconds"), (1...SubLength.maxSeconds).contains(sec) else {
+                    throw ToolError("sub_lengths[\(i)]: “seconds” must be between 1 and \(Int(SubLength.maxSeconds)).")
                 }
                 let slot = TimeSlot(from: f, to: e, noon: noon)
                 guard slot.minutes >= 1 else { throw ToolError("sub_lengths[\(i)]: “to” isn't after “from”.") }

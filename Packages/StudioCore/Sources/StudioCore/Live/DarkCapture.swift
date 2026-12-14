@@ -27,9 +27,10 @@ public enum DarkCapture {
                 header = e.header
                 progress(Progress(done: i + 1, total: n))
             }
-            // Mean with the highest and lowest value per pixel thrown out (cosmic rays, noise spikes).
-            let k = Float(max(1, n - 2))
-            let master = (0..<sum.count).map { (sum[$0] - lo[$0] - hi[$0]) / k }
+            // Mean with the highest and lowest value per pixel thrown out (cosmic rays, noise spikes) — when
+            // there are enough frames for that: with one or two long darks it's the plain mean.
+            let master = n >= 3 ? (0..<sum.count).map { (sum[$0] - lo[$0] - hi[$0]) / Float(n - 2) }
+                                : sum.map { $0 / Float(n) }
             let temp = temps.isEmpty ? 20 : temps.reduce(0, +) / Double(temps.count)
             header.setString("IMAGETYP", "Dark")
             header.setString("FILTER", "dark")

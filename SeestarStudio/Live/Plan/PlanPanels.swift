@@ -266,7 +266,12 @@ struct PlanPanel: View {
                 HStack(spacing: 6) {
                     if e.pinned { Image(systemName: "pin.fill").font(.system(size: 8.5)).foregroundStyle(Theme.accent) }
                     else { Text("Suggested").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.faint) }
-                    if let f = e.target.filter { FilterTag(filter: f) }
+                    if e.target.splitsFilters, let lp = e.target.lpMinutes {
+                        Text("LP \(Fmt.hm(lp)) → IR-cut").font(.system(size: 9.5, weight: .bold)).lineLimit(1).fixedSize()
+                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                            .background(Capsule().fill(Theme.warm.opacity(0.16))).foregroundStyle(Theme.warm)
+                            .help("LP first, then IR-cut — set on its page")
+                    } else if let f = e.target.filter { FilterTag(filter: f) }
                     if let s = e.target.exposureSegments, !s.isEmpty {
                         Text(s.map { "\(Int($0.seconds)) s" }.joined(separator: " → ")).font(.system(size: 9.5, weight: .bold))
                             .padding(.horizontal, 5).padding(.vertical, 1.5)

@@ -162,9 +162,19 @@ final class PlanModel {
         if let k = targets.firstIndex(where: { $0.name == name }) { targets[k].wantedMinutes = minutes }
     }
 
+    /// One filter all night (ends any LP / IR-cut split).
     func setFilter(_ name: String, filter: String?) {
         keep(name)
-        if let k = targets.firstIndex(where: { $0.name == name }) { targets[k].filter = filter }
+        if let k = targets.firstIndex(where: { $0.name == name }) { targets[k].filter = filter; targets[k].lpMinutes = nil }
+    }
+
+    /// LP for `lpMinutes` of its imaging time, then IR-cut. With `irMinutes` (and no set times, which fix the
+    /// total) the wanted time becomes LP + IR-cut, so both lengths are what gets planned.
+    func setFilterSplit(_ name: String, lpMinutes: Double, irMinutes: Double? = nil) {
+        keep(name)
+        guard let k = targets.firstIndex(where: { $0.name == name }) else { return }
+        targets[k].lpMinutes = max(5, lpMinutes)
+        if let ir = irMinutes, !targets[k].hasSetTimes { targets[k].wantedMinutes = max(10, max(5, lpMinutes) + max(0, ir)) }
     }
 
     // MARK: Set times

@@ -16,14 +16,26 @@ public struct PlanTarget: Codable, Sendable, Hashable, Identifiable {
     /// carries across a night boundary) and the sub length to use inside it. nil or empty = the run's sub length
     /// everywhere, which is how every plan behaved before this existed.
     public var exposureSegments: [ExposureSegment]?
+    /// Split between the filters: shoot through LP for this many minutes of its imaging time tonight, then
+    /// switch to IR-cut for the rest. nil = one filter all night (`filter`).
+    public var lpMinutes: Double?
     public var id: String { name }
     public var hasSetTimes: Bool { !(slots ?? []).isEmpty }
     public var hasExposureSegments: Bool { !(exposureSegments ?? []).isEmpty }
+    public var splitsFilters: Bool { (lpMinutes ?? 0) > 0 }
     public init(name: String, coord: SkyCoord, wantedMinutes: Double = 120, filter: String? = nil, framing: Framing? = nil,
-                slots: [TimeSlot]? = nil, exposureSegments: [ExposureSegment]? = nil) {
+                slots: [TimeSlot]? = nil, exposureSegments: [ExposureSegment]? = nil, lpMinutes: Double? = nil) {
         self.name = name; self.coord = coord; self.wantedMinutes = wantedMinutes; self.filter = filter; self.framing = framing
         self.slots = slots
         self.exposureSegments = exposureSegments
+        self.lpMinutes = lpMinutes
+    }
+
+    /// The filter it wants once it has had `minutesShotLP` minutes through LP tonight: LP until its LP
+    /// length is used up, then IR-cut; without a split, its own filter (nil = no preference).
+    public func filter(minutesShotLP: Double) -> String? {
+        guard let lp = lpMinutes, lp > 0 else { return filter }
+        return minutesShotLP < lp ? "LP" : "IR"
     }
 
     /// The sub length this target wants at a moment of the night — the one covering it — or nil to use the
@@ -103,6 +115,18 @@ public struct ExposureSegment: Codable, Sendable, Hashable {
 
 /// Which sub length to shoot at a moment: a target's own stretch if one covers it, else the run's setting.
 public enum SubLength {
+    /// The longest sub the app offers: 5 minutes.
+    public static let maxSeconds: Double = 300
+    /// Stops for a sub-length stepper, finer at the short end, up to `maxSeconds`.
+    public static let ladder: [Double] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 45, 50, 60,
+                                          75, 90, 120, 150, 180, 210, 240, 270, 300]
+    /// The next stop above (or below) `seconds` on the ladder, kept within `range`; a value between two
+    /// stops moves to the neighbouring stop, so a hand-typed 17 s steps to 20 or 15.
+    public static func step(_ seconds: Double, up: Bool, in range: ClosedRange<Double> = 1...maxSeconds) -> Double {
+        let stops = ladder.filter(range.contains)
+        let next = up ? stops.first { $0 > seconds + 1e-9 } : stops.last { $0 < seconds - 1e-9 }
+        return min(range.upperBound, max(range.lowerBound, next ?? seconds))
+    }
     /// The sub length a target asks for at this minute of the night, or nil when no stretch covers it.
     public static func pick(_ segments: [ExposureSegment]?, at minutes: Double) -> Double? {
         for s in (segments ?? []).sorted(by: { $0.from < $1.from }) where s.seconds > 0 && s.covers(minutes) { return s.seconds }
