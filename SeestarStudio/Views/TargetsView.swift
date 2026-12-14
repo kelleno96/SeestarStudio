@@ -149,6 +149,16 @@ struct StackCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 AsyncThumb(url: stack.preview ?? stack.fits, maxPixel: 600)
                     .frame(height: 200).clipped()
+                    .overlay(alignment: .topTrailing) {
+                        if hover {
+                            Button { confirmDelete = true } label: {
+                                Image(systemName: "trash").font(.callout.weight(.semibold)).padding(7)
+                                    .background(Circle().fill(.black.opacity(0.6)))
+                            }
+                            .buttonStyle(.plain).foregroundStyle(.white).padding(8)
+                            .help(stack.kind == .seestar ? "Remove from library (the Seestar file stays)" : "Delete this stack (frames are kept)")
+                        }
+                    }
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(stack.target).font(.headline)
@@ -177,7 +187,7 @@ struct StackCard: View {
         }
         .confirmationDialog("Delete this stack?", isPresented: $confirmDelete) {
             Button("Delete", role: .destructive) { model.library.deleteStack(stack); model.refresh() }
-        } message: { Text(stack.kind == .seestar ? "The Seestar file stays on disk." : "The master image and its edits will be moved out of the library.") }
+        } message: { Text(stack.kind == .seestar ? "The Seestar file stays on disk." : "The master image and its edits go to the Trash. Your frames stay.") }
     }
 
     @ViewBuilder var kindBadge: some View {

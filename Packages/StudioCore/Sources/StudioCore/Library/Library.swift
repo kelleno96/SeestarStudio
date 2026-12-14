@@ -245,9 +245,26 @@ public final class Library: @unchecked Sendable {
                    s.id, s.target, json, s.created)
     }
 
+    /// Remove a stack from the library. A stack this app made goes to the Trash with its folder (master,
+    /// edits, previews), and its target's stack folder goes too once it's empty. A Seestar stack is the
+    /// scope's own file and stays where it is. Source frames are never touched.
     public func deleteStack(_ s: StackRecord) {
-        if s.kind != .seestar { try? FileManager.default.removeItem(at: s.folder) }
+        let fm = FileManager.default
+        if s.kind != .seestar, s.folder.path.hasPrefix(stacksDir.path) {
+            if (try? fm.trashItem(at: s.folder, resultingItemURL: nil)) == nil { try? fm.removeItem(at: s.folder) }
+            let parent = s.folder.deletingLastPathComponent()
+            if parent != stacksDir, let rest = try? fm.contentsOfDirectory(atPath: parent.path),
+               rest.allSatisfy({ $0.hasPrefix(".") }) { try? fm.removeItem(at: parent) }
+        }
         _ = try? db.run("DELETE FROM stacks WHERE id = ?", s.id)
+    }
+
+    /// Bytes a stack's folder takes on disk (0 for Seestar stacks, which deleting leaves in place).
+    public func diskSize(_ s: StackRecord) -> Int64 {
+        guard s.kind != .seestar, let e = FileManager.default.enumerator(at: s.folder, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let u as URL in e { total += Int64((try? u.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?.totalFileAllocatedSize ?? 0) }
+        return total
     }
 
     public func newStackFolder(target: String) -> (id: String, folder: URL) {

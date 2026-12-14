@@ -12,6 +12,8 @@ struct TargetDetailView: View {
     @State private var inspectSession: SessionRecord?
     @State private var confirmDeleteSession: SessionRecord?
     @State private var showCombine = false
+    @State private var confirmDeleteStacks = false
+    var ownStacks: [StackRecord] { stacks.filter { $0.kind != .seestar } }
 
     var target: TargetSummary? { model.targets.first { $0.name == targetName } }
     var dso: DeepSkyObject? { Catalogs.shared.resolve(targetName) }
@@ -43,6 +45,15 @@ struct TargetDetailView: View {
                 _ = job
             }
             .environment(model)
+        }
+        .confirmationDialog("Delete \(ownStacks.count) stack\(ownStacks.count == 1 ? "" : "s") of \(targetName)?", isPresented: $confirmDeleteStacks) {
+            Button("Delete \(ownStacks.count) stack\(ownStacks.count == 1 ? "" : "s")", role: .destructive) {
+                for s in ownStacks { model.library.deleteStack(s) }
+                model.refresh()
+            }
+        } message: {
+            let bytes = ownStacks.reduce(Int64(0)) { $0 + model.library.diskSize($1) }
+            Text("The masters, their edits and previews (\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))) go to the Trash. Your \(sessions.reduce(0) { $0 + $1.frameCount }) frames stay, so you can restack any time\(stacks.count > ownStacks.count ? "; Seestar's own stacks are kept too" : "").")
         }
         .sheet(isPresented: $showCombine) { CombineSheet(target: targetName, stacks: stacks).environment(model) }
         .sheet(item: $inspectSession) { s in
@@ -149,6 +160,11 @@ struct TargetDetailView: View {
                 if !stacks.isEmpty {
                     Button { showCombine = true } label: { Label("Combine IR-cut + LP…", systemImage: "square.2.layers.3d.top.filled") }
                         .help("Blend a broadband (IR-cut) stack with a dual-band (LP) stack: Ha-boosted RGB, LP luminance, or bicolor")
+                }
+                if !ownStacks.isEmpty {
+                    Spacer()
+                    Button(role: .destructive) { confirmDeleteStacks = true } label: { Label("Delete stacks…", systemImage: "trash") }
+                        .help("Delete every stack made for \(targetName) — the frames stay, so you can restack any time")
                 }
             }
             if !stacks.isEmpty {
