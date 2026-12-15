@@ -21,6 +21,8 @@ public struct StackSettings: Codable, Hashable, Sendable {
     /// before stacking, measured from the lights themselves — see `SkyFlattening`. nil = off (an optional, so
     /// settings saved before it existed still load).
     public var flattenVignetting: Bool? = nil
+    /// Cap on frames combined per batch (nil = as many as the disk has room for). For testing batching.
+    public var maxFramesPerBatch: Int? = nil
     public var flattensVignetting: Bool { flattenVignetting ?? false }
     public init() {}
 }
@@ -86,9 +88,12 @@ public struct StackResult: Sendable {
 }
 
 public enum StackError: Error, LocalizedError {
-    case noFrames, tooFewAccepted(Int), referenceFailed
+    case noFrames, tooFewAccepted(Int), referenceFailed, diskFull(needed: Int64, free: Int64)
     public var errorDescription: String? {
         switch self {
+        case .diskFull(let need, let free):
+            let f = ByteCountFormatter()
+            return "Not enough disk space to stack: even a small batch of registered frames needs \(f.string(fromByteCount: need)), and only \(f.string(fromByteCount: free)) is free (5 GB is kept spare)." 
         case .noFrames: return "No light frames to stack."
         case .tooFewAccepted(let n): return "Only \(n) frame(s) passed quality checks and alignment — at least 2 are needed."
         case .referenceFailed: return "Couldn't find enough stars in the reference frame."
@@ -354,73 +359,99 @@ public final class Stacker: @unchecked Sendable {
 
         // ---------------------------------------------------------------- 4. calibrate + warp to cache
         let W = ref.width, H = ref.height
-        var cached = [Int: CachedFrame]()
         var norms = [Int: NormalizedInput]()
-        var streaks = [Int: [Streak]]()
         let pw = max(1, W / 4), ph = max(1, H / 4)
         var previewSum = [Float](repeating: 0, count: pw * ph * 3), previewW = [Float](repeating: 0, count: pw * ph * 3)
         done = 0
         let warpWorkers = 4
-        var thrown: Error?
-        DispatchQueue.concurrentPerform(iterations: warpWorkers) { wk in
-            var k = wk
-            while k < accepted.count {
-                if cancel.isCancelled || thrown != nil { return }
-                let i = accepted[k]
-                do {
-                    var (rgb, _, _, _, _, clip) = try prepare(frames[i])
-                    frameFlat?.apply(to: &rgb)
-                    let inv = reps[i].transform!.inverse
-                    let warped = GPU.shared.warpLanczos(rgb, inverse: inv, outWidth: W, outHeight: H)
-                    // Carry the saturation mask through the same registration transform, one plane at a
-                    // time to keep the transient buffers small: a warped sample ≥ 0.5 means the pixel
-                    // landed on clipped sensor data.
-                    var mask: ClipMask? = nil
-                    if let clip {
-                        var m = ClipMask(width: W, height: H, channels: clip.channels)
-                        for c in 0..<clip.channels {
-                            let wm = GPU.shared.warpLanczos(clip.planeImage(c), inverse: inv, outWidth: W, outHeight: H)
-                            for i in 0..<(W * H) where wm.data[i] >= 0.5 { m.set(channel: c, pixel: i) }
-                        }
-                        mask = m
-                    }
-                    // Satellites, aeroplanes, meteors: found in the registered frame, so they line up across frames.
-                    let found = StreakDetector.detect(warped.luminance())
-                    let cf = try CachedFrame.write(warped, to: cacheDir.appendingPathComponent("f\(i).f16"))
-                    let a = analyses[i]!
-                    let s = reps[i].photometricScale ?? 1
-                    let inp = NormalizedInput(frame: cf, offset: a.background, scale: s, target: refBg, weight: reps[i].weight ?? 1, clip: mask)
-                    let small = warped.resized(width: pw, height: ph)
-                    lock.lock()
-                    cached[i] = cf; norms[i] = inp; streaks[i] = found
-                    for c in 0..<3 { for j in 0..<(pw * ph) {
-                        let v = small.data[c * pw * ph + j]
-                        if v.isFinite { previewSum[c * pw * ph + j] += ((v - a.background[c]) * s + refBg[c]); previewW[c * pw * ph + j] += 1 }
-                    } }
-                    done += 1
-                    let fr = Double(done) / Double(accepted.count)
-                    let snap: Image? = (done % 4 == 0 || done == accepted.count) ?
-                        Image(width: pw, height: ph, channels: 3, data: zip(previewSum, previewW).map { $1 > 0 ? $0 / $1 : 0 }) : nil
-                    lock.unlock()
-                    progress(StackProgress(phase: .warping, fraction: fr, message: "Registered \(done) of \(accepted.count) frames", preview: snap, reports: nil))
-                } catch { lock.lock(); thrown = error; lock.unlock() }
-                k += warpWorkers
-            }
+
+        // Every registered frame waits on disk (Float16, ~46 MB for a Seestar frame) until they're combined.
+        // A big stack can need more room than the disk has, so it's combined in batches that fit, each with
+        // its own outlier rejection, and the batches averaged by how many frames each one had at each pixel.
+        // Batches take every k-th frame, so each spans all the nights.
+        let perFrame = Int64(W * H * 3 * 2)
+        let free = (try? cacheDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage ?? Int64.max
+        let room = max(0, free - max(5_000_000_000, free / 10))           // leave 5 GB or a tenth free
+        let fit = min(settings.maxFramesPerBatch ?? .max, Int(min(Int64(accepted.count), room / perFrame)))
+        guard fit >= min(accepted.count, 10) else {
+            throw StackError.diskFull(needed: perFrame * Int64(min(accepted.count, 10)), free: free)
         }
+        let nBatches = Int((Double(accepted.count) / Double(max(1, fit))).rounded(.up))
+        let batches = (0..<nBatches).map { b in stride(from: b, to: accepted.count, by: nBatches).map { accepted[$0] } }
+        if nBatches > 1 {
+            progress(StackProgress(phase: .warping, fraction: 0, message: String(format: "All %d registered frames at once would need %.0f GB of disk — combining them in %d batches instead", accepted.count, Double(perFrame * Int64(accepted.count)) / 1e9, nBatches), preview: nil, reports: nil))
+        }
+
+        var parts = [IntegrationResult]()
+        for (bi, subset) in batches.enumerated() {
+        var cached = [Int: CachedFrame]()
+        var streaks = [Int: [Streak]]()
+        var thrown: Error?
+                DispatchQueue.concurrentPerform(iterations: warpWorkers) { wk in
+                    var k = wk
+                    while k < subset.count {
+                        if cancel.isCancelled || thrown != nil { return }
+                        let i = subset[k]
+                        do {
+                            var (rgb, _, _, _, _, clip) = try prepare(frames[i])
+                            frameFlat?.apply(to: &rgb)
+                            let inv = reps[i].transform!.inverse
+                            let warped = GPU.shared.warpLanczos(rgb, inverse: inv, outWidth: W, outHeight: H)
+                            // Carry the saturation mask through the same registration transform, one plane at a
+                            // time to keep the transient buffers small: a warped sample ≥ 0.5 means the pixel
+                            // landed on clipped sensor data.
+                            var mask: ClipMask? = nil
+                            if let clip {
+                                var m = ClipMask(width: W, height: H, channels: clip.channels)
+                                for c in 0..<clip.channels {
+                                    let wm = GPU.shared.warpLanczos(clip.planeImage(c), inverse: inv, outWidth: W, outHeight: H)
+                                    for i in 0..<(W * H) where wm.data[i] >= 0.5 { m.set(channel: c, pixel: i) }
+                                }
+                                mask = m
+                            }
+                            // Satellites, aeroplanes, meteors: found in the registered frame, so they line up across frames.
+                            let found = StreakDetector.detect(warped.luminance())
+                            let cf = try CachedFrame.write(warped, to: cacheDir.appendingPathComponent("f\(i).f16"))
+                            let a = analyses[i]!
+                            let s = reps[i].photometricScale ?? 1
+                            let inp = NormalizedInput(frame: cf, offset: a.background, scale: s, target: refBg, weight: reps[i].weight ?? 1, clip: mask)
+                            let small = warped.resized(width: pw, height: ph)
+                            lock.lock()
+                            cached[i] = cf; norms[i] = inp; streaks[i] = found
+                            for c in 0..<3 { for j in 0..<(pw * ph) {
+                                let v = small.data[c * pw * ph + j]
+                                if v.isFinite { previewSum[c * pw * ph + j] += ((v - a.background[c]) * s + refBg[c]); previewW[c * pw * ph + j] += 1 }
+                            } }
+                            done += 1
+                            let fr = Double(done) / Double(accepted.count)
+                            let snap: Image? = (done % 4 == 0 || done == accepted.count) ?
+                                Image(width: pw, height: ph, channels: 3, data: zip(previewSum, previewW).map { $1 > 0 ? $0 / $1 : 0 }) : nil
+                            lock.unlock()
+                            progress(StackProgress(phase: .warping, fraction: fr, message: batches.count > 1 ? "Registered \(done) of \(accepted.count) frames (batch \(bi + 1) of \(batches.count))" : "Registered \(done) of \(accepted.count) frames", preview: snap, reports: nil))
+                        } catch { lock.lock(); thrown = error; lock.unlock() }
+                        k += warpWorkers
+                    }
+                }
         defer { for c in cached.values { c.delete() } }
         if let t = thrown { throw t }
         try cancel.check()
 
         // Something found in the same place in many frames is in the sky, not passing through: keep it.
-        let kept = accepted.filter { norms[$0] != nil }
+        let kept = subset.filter { norms[$0] != nil }
         let cleaned = StreakDetector.dropRecurring(kept.map { streaks[$0] ?? [] })
         for (k, i) in kept.enumerated() { norms[i]?.streaks = cleaned[k]; reps[i].streaks = cleaned[k].count }
 
         // ---------------------------------------------------------------- 5. integrate
-        let inputs = accepted.compactMap { norms[$0] }
-        let integ = try Integrator.integrate(inputs, options: settings.integration, cancel: cancel) { f in
-            self.progress(StackProgress(phase: .integrating, fraction: f, message: self.settings.integration.excludeClipped ? "Combining \(inputs.count) frames, taking clipped pixels from unsaturated exposures" : "Combining \(inputs.count) frames with outlier rejection", preview: nil, reports: nil))
+        let inputs = subset.compactMap { norms[$0] }
+        let label = batches.count > 1 ? " (batch \(bi + 1) of \(batches.count))" : ""
+        parts.append(try Integrator.integrate(inputs, options: settings.integration, cancel: cancel) { f in
+            self.progress(StackProgress(phase: .integrating, fraction: f, message: (self.settings.integration.excludeClipped ? "Combining \(inputs.count) frames, taking clipped pixels from unsaturated exposures" : "Combining \(inputs.count) frames with outlier rejection") + label, preview: nil, reports: nil))
+        })
+        for c in cached.values { c.delete() }
+        cached.removeAll()
         }
+        let integ = parts.count == 1 ? parts[0] : Integrator.merge(parts)
         var image = integ.image
         var rejection = integ.rejectedHigh
         var coverage = integ.coverage

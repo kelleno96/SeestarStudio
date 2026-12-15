@@ -113,6 +113,38 @@ public struct IntegrationResult: Sendable {
 }
 
 public enum Integrator {
+    /// Combine results integrated from separate batches of frames: per pixel, each batch counts as many
+    /// times as it had frames there (its coverage), as if all the frames had been combined at once.
+    public static func merge(_ parts: [IntegrationResult]) -> IntegrationResult {
+        precondition(!parts.isEmpty)
+        let first = parts[0]
+        let w = first.image.width, h = first.image.height, ch = first.image.channels, n = w * h
+        var img = [Float](repeating: 0, count: n * ch), hi = [Float](repeating: 0, count: n), lo = [Float](repeating: 0, count: n)
+        var cov = [Float](repeating: 0, count: n)
+        for p in parts {
+            for i in 0..<n {
+                let c = p.coverage.data[i]
+                guard c > 0 else { continue }
+                cov[i] += c
+                hi[i] += p.rejectedHigh.data[i] * c; lo[i] += p.rejectedLow.data[i] * c
+                for k in 0..<ch {
+                    let v = p.image.data[k * n + i]
+                    if v.isFinite { img[k * n + i] += v * c }
+                }
+            }
+        }
+        for i in 0..<n {
+            let c = cov[i]
+            if c > 0 { hi[i] /= c; lo[i] /= c; for k in 0..<ch { img[k * n + i] /= c } }
+            else { for k in 0..<ch { img[k * n + i] = .nan } }
+        }
+        return IntegrationResult(image: Image(width: w, height: h, channels: ch, data: img),
+                                 rejectedHigh: Image(width: w, height: h, channels: 1, data: hi),
+                                 rejectedLow: Image(width: w, height: h, channels: 1, data: lo),
+                                 coverage: Image(width: w, height: h, channels: 1, data: cov),
+                                 rescuedPixels: parts.reduce(0) { $0 + $1.rescuedPixels })
+    }
+
     /// Integrate cached, registered frames with pixel rejection, processing in row bands.
     public static func integrate(_ inputs: [NormalizedInput], options: IntegrationOptions,
                                  cancel: CancelToken? = nil, progress: ((Double) -> Void)? = nil) throws -> IntegrationResult {

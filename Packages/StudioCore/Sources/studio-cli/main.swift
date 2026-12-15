@@ -243,6 +243,7 @@ if args.count > 1 && args[1] == "stack" {
     if ProcessInfo.processInfo.environment["DARKOPT"] == "0" { settings.calibration.optimizeDarkScale = false }
     if ProcessInfo.processInfo.environment["CENTREREF"] == "0" { settings.centreReferenceOnRotation = false }
     settings.flattenVignetting = ProcessInfo.processInfo.environment["FLAT"] == "1"
+    settings.maxFramesPerBatch = ProcessInfo.processInfo.environment["BATCH"].flatMap { Int($0) }
     if let e = ProcessInfo.processInfo.environment["MAXECC"], let v = Double(e) { settings.maxEccentricity = v; settings.hardMaxEccentricity = v }
     let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "fit" }.sorted { $0.lastPathComponent < $1.lastPathComponent }.prefix(limit)
@@ -351,7 +352,7 @@ if args.count > 1 && args[1] == "combine" {
         if let v = ProcessInfo.processInfo.environment["STRENGTH"].flatMap(Double.init) { o.strength = Float(v) }
         let img = c.combine(o)
         let out = URL(fileURLWithPath: args[4] + "_\(m == .haRGB ? "hargb" : m == .lpLuminance ? "lum" : m == .lpRed ? "lpred" : "hoo").jpg")
-        try ImageExport.write(ImageExport.cgImage(Stretch.auto(img.downsampled(maxEdge: 900), linked: true))!, to: out, type: .jpeg)
+        try ImageExport.write(ImageExport.cgImage(Stretch.auto(img.downsampled(maxEdge: 900), linked: ProcessInfo.processInfo.environment["LINKED"] == "1"))!, to: out, type: .jpeg)
     }
     print("ok")
 }

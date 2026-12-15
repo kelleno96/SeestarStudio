@@ -10,7 +10,7 @@ public enum CombineMode: String, Codable, CaseIterable, Sendable, Identifiable {
     public var explanation: String {
         switch self {
         case .haRGB: return "Keeps the natural colour and stars of the IR-cut stack, and adds the hydrogen-alpha nebula signal from the LP stack's red channel wherever it is brighter."
-        case .lpLuminance: return "Uses the LP stack's clean nebula brightness as the detail layer and the IR-cut stack for colour."
+        case .lpLuminance: return "Uses the LP stack's clean nebula brightness as the detail layer and the IR-cut stack for colour. Nebulae only get the colour the IR-cut stack recorded, so faint ones come out pale; for red hydrogen glow use Ha-boosted RGB."
         case .bicolor: return "False-colour narrowband from the LP stack alone: hydrogen-alpha → red, oxygen-III → teal."
         case .lpRed: return "Red comes from the LP stack (hydrogen-alpha nebula, low light pollution); green and blue come from the IR-cut stack."
         }
@@ -200,27 +200,58 @@ public final class StackCombiner: @unchecked Sendable {
         return out
     }
 
+    /// LRGB: brightness from the LP stack, colour from the IR-cut stack.
+    ///
+    /// Each colour channel keeps its own sky level and its share of the brightness above it, measured on a
+    /// lightly smoothed copy so dividing by faint signal doesn't blow up noise; where there's barely any
+    /// signal (the sky) the share fades to neutral, so the sky keeps the IR-cut stack's colour. The swap
+    /// fades in over the edge of the LP coverage instead of switching on at it.
     func lpLuminance(_ o: CombineOptions) -> Image {
-        let n = base.planeSize
-        let lb = base.luminance(), lo = overlay.luminance()
-        let (bm, bh) = StackCombiner.levels(lb.data[0..<n], mask: { lo.data[$0].isFinite })
+        let n = base.planeSize, w = base.width, h = base.height
+        let lo = overlay.luminance(), lb = base.luminance()
+        let covered: (Int) -> Bool = { lo.data[$0].isFinite }
+        let (bm, bh) = StackCombiner.levels(lb.data[0..<n], mask: covered)
         let (om, oh) = StackCombiner.levels(lo.data[0..<n])
         let scale = (bh - bm) / max(1e-6, oh - om)
+        let bg = (0..<3).map { c in StackCombiner.levels(base.data[(c * n)..<((c + 1) * n)], mask: covered).0 }
+        let soft = GPU.shared.gaussianBlur(base, sigma: 4)
+        let softL = soft.luminance()
+        var sky = [Float]()
+        for i in stride(from: 0, to: n, by: max(1, n / 200_000)) where covered(i) && softL.data[i].isFinite { sky.append(softL.data[i]) }
+        let sigma = max(1e-6, Stats.clippedMedianSigma(sky).sigma)
+        let fe = Self.coverageFeather(overlay, width: w, height: h)
+        let k = min(1, max(0, o.strength))
         var out = base
-        let k = min(1, o.strength)
         for i in 0..<n {
             let l2 = lo.data[i]
             guard l2.isFinite else { continue }
-            let l = lb.data[i]
-            let target = (l2 - om) * scale + bm
-            let nl = l + (max(target, l * 0.5) - l) * k
-            // Scale colour around the sky level so the background doesn't change hue.
-            let f = (l - bm) > 1e-5 ? max(0, (nl - bm) / (l - bm)) : 1
+            let lt = (l2 - om) * scale + bm                                  // LP brightness, on the IR-cut scale
+            let sl = softL.data[i] - bm
+            let colourful = min(1, max(0, (sl - sigma) / (4 * sigma)))     // 0 in the sky, 1 on real signal
+            let mix = k * fe.data[i]
             for c in 0..<3 {
-                out.data[c * n + i] = (l - bm) > 1e-5 ? bm + (base.data[c * n + i] - bm) * min(f, 8) : base.data[c * n + i] + (nl - l)
+                var share: Float = 1
+                if sl > 0 { share = min(4, max(0, (soft.data[c * n + i] - bg[c]) / sl)) }
+                share = 1 + (share - 1) * colourful
+                let lrgb = bg[c] + (lt - bm) * share
+                out.data[c * n + i] = base.data[c * n + i] + (lrgb - base.data[c * n + i]) * mix
             }
         }
         return out
+    }
+
+    /// 0 at the edge of the overlay's coverage rising to 1 well inside it, smooth (low resolution, blurred).
+    static func coverageFeather(_ overlay: Image, width w: Int, height h: Int) -> Image {
+        let f = 8, sw = max(1, w / f), sh = max(1, h / f)
+        var wt = [Float](repeating: 0, count: sw * sh)
+        for y in 0..<h { for x in 0..<w where overlay.data[y * w + x].isFinite {
+            wt[min(sh - 1, y / f) * sw + min(sw - 1, x / f)] += 1
+        } }
+        for j in wt.indices { wt[j] /= Float(f * f) }
+        let sigma = Float(max(4, min(sw, sh) / 12))
+        let bw = GPU.shared.gaussianBlur(Image(width: sw, height: sh, channels: 1, data: wt), sigma: sigma)
+        let feather = bw.data.map { min(1, max(0, ($0 - 0.5) * 2.5)) }
+        return Image(width: sw, height: sh, channels: 1, data: feather).resizedBilinear(width: w, height: h)
     }
 
     func bicolor(_ o: CombineOptions) -> Image {
